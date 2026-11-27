@@ -7,17 +7,27 @@
 //! - HTML only ever goes to `html` (shown in the locked-down web view) or through the
 //!   converters to text and blocks. Nothing is fetched.
 
+use std::borrow::Cow;
+use std::collections::HashMap;
+
+use crate::contain::contained;
 use base64::Engine as _;
-use mail_parser::{Addr, Address, HeaderValue, MessageParser, MessagePart, MimeHeaders, PartType};
+use mail_parser::{
+    AddressList, Charset, Encoding, Mailbox, MessageParser, MessagePart, PartKind, TextList,
+};
 
 use crate::mail::{
-    self, Attachment, Draft, INLINE_IMAGE_BUDGET, MAX_BODY_CHARS, MAX_HTML_BYTES, Message, Person,
-    ReplyTo, clean_header, inline_image, is_address, is_message_id, paragraphs, prefix,
-    safe_file_name, split_quote, unsubscribe_link,
+    self, Attachment, Draft, MAX_BODY_CHARS, Message, Person, ReplyTo, clean_header, is_address,
+    is_message_id, paragraphs, safe_file_name, split_quote, unsubscribe_link,
 };
 
 type Parsed<'a> = mail_parser::Message<'a>;
 
+/// Larger HTML bodies stay in the native reader only, as with Gmail.
+pub(crate) const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
+/// The most that images embedded in a message (`cid:` links) may add to its HTML, counted
+/// per link as written: a link repeated a thousand times costs a thousand copies.
+pub(crate) const INLINE_IMAGE_BUDGET: usize = 4 * 1024 * 1024;
 const SNIPPET_CHARS: usize = 200;
 /// A list row needs the first and the latest few, not a whole long chain.
 const MAX_REFERENCES: usize = 200;
@@ -40,18 +50,23 @@ pub struct Headers {
 
 /// One whole message. `message_key` is the backend's id for it, carried by its attachments.
 pub fn message(raw: &[u8], message_key: &str) -> Option<Message> {
+    contained(|| read_message(raw, message_key)).flatten()
+}
+
+fn read_message(raw: &[u8], message_key: &str) -> Option<Message> {
     let parsed = parse(raw)?;
     let from = from_of(&parsed);
     let to = people_of(parsed.all_to());
     let cc = people_of(parsed.all_cc());
-    let blocks = body_blocks(&parsed);
-    let mut html = html_of(&parsed);
+    let body = Body::of(&parsed);
+    let blocks = body.blocks();
+    let mut html = body.html();
     // Images embedded in the message itself are inlined as data URLs, so the original
     // view can show them without any network access.
     if let Some(html) = html.as_mut()
-        && html.contains("cid:")
+        && let Some(inlined) = inline_images(html, &parsed)
     {
-        inline_images(html, &parsed);
+        *html = inlined;
     }
     Some(Message {
         sender: sender_of(&from),
@@ -63,14 +78,13 @@ pub fn message(raw: &[u8], message_key: &str) -> Option<Message> {
         reply_to: people_of(parsed.reply_to()).into_iter().next(),
         attachments: attachments(&parsed, message_key),
         unsubscribe: parsed
-            .header_raw("List-Unsubscribe")
+            .headers()
+            .get("List-Unsubscribe")
+            .and_then(|header| std::str::from_utf8(header.raw_value()).ok())
             .and_then(unsubscribe_link),
-        message_id: ids(parsed.header("Message-ID"))
-            .into_iter()
-            .next()
-            .unwrap_or_default(),
+        message_id: message_id(&parsed),
         // HTML is read through the blocks: the text converter marks up bold and links.
-        snippet: match first_plain(&parsed) {
+        snippet: match &body.plain {
             Some(text) => preview(text),
             None => preview(&blocks_text(&blocks)),
         },
@@ -82,6 +96,10 @@ pub fn message(raw: &[u8], message_key: &str) -> Option<Message> {
 
 /// The decoded bytes of one attachment, by the id `message` gave it.
 pub fn attachment(raw: &[u8], attachment_id: &str) -> Option<Vec<u8>> {
+    contained(|| read_attachment(raw, attachment_id)).flatten()
+}
+
+fn read_attachment(raw: &[u8], attachment_id: &str) -> Option<Vec<u8>> {
     if attachment_id.is_empty()
         || attachment_id.len() > 9
         || !attachment_id.bytes().all(|b| b.is_ascii_digit())
@@ -90,15 +108,20 @@ pub fn attachment(raw: &[u8], attachment_id: &str) -> Option<Vec<u8>> {
     }
     let index: usize = attachment_id.parse().ok()?;
     let parsed = parse(raw)?;
-    let part = parsed.parts.get(index)?;
-    is_attachment(part).then(|| part.contents().to_vec())
+    let part = parsed.root().parts().nth(index)?;
+    is_attachment(&part).then(|| part.decoded().into_owned())
 }
 
 /// A saved draft, ready for editing.
 pub fn draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> Option<Draft> {
+    contained(|| read_draft(raw, draft_id, message_key, thread_id)).flatten()
+}
+
+fn read_draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> Option<Draft> {
     let parsed = parse(raw)?;
-    let (body, quoted) = split_quote(&body_text(&parsed));
-    let in_reply_to = ids(parsed.header("In-Reply-To")).into_iter().next();
+    let body = Body::of(&parsed);
+    let (text, quoted) = split_quote(&body.text());
+    let in_reply_to = ids(parsed.in_reply_to()).into_iter().next();
     Some(Draft {
         id: draft_id.to_string(),
         to: address_text(parsed.all_to()),
@@ -106,9 +129,9 @@ pub fn draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> 
         bcc: address_text(parsed.all_bcc()),
         attachments: attachments(&parsed, message_key),
         subject: parsed.subject().map(clean_header).unwrap_or_default(),
-        body,
+        body: text,
         quoted,
-        html: html_of(&parsed),
+        html: body.html(),
         reply: in_reply_to.map(|message_id| ReplyTo {
             thread_id: thread_id.to_string(),
             message_id,
@@ -118,11 +141,15 @@ pub fn draft(raw: &[u8], draft_id: &str, message_key: &str, thread_id: &str) -> 
 
 /// Reads a header block alone (what `BODY.PEEK[HEADER.FIELDS (...)]` returns).
 pub fn headers(raw_header_bytes: &[u8]) -> Option<Headers> {
+    contained(|| read_headers(raw_header_bytes)).flatten()
+}
+
+fn read_headers(raw_header_bytes: &[u8]) -> Option<Headers> {
     let parsed = MessageParser::default().parse_headers(raw_header_bytes)?;
-    if parsed.parts.first()?.headers.is_empty() {
+    if parsed.headers().is_empty() {
         return None;
     }
-    let mut references = ids(parsed.header("References"));
+    let mut references = ids(parsed.references());
     if references.len() > MAX_REFERENCES {
         // The first names the thread's root; the last are the closest.
         let tail = references.split_off(references.len() - (MAX_REFERENCES - 1));
@@ -130,49 +157,49 @@ pub fn headers(raw_header_bytes: &[u8]) -> Option<Headers> {
         references.extend(tail);
     }
     Some(Headers {
-        message_id: ids(parsed.header("Message-ID"))
-            .into_iter()
-            .next()
-            .unwrap_or_default(),
-        in_reply_to: ids(parsed.header("In-Reply-To")).into_iter().next(),
+        message_id: message_id(&parsed),
+        in_reply_to: ids(parsed.in_reply_to()).into_iter().next(),
         references,
         from: from_of(&parsed),
         to: people_of(parsed.all_to()),
         cc: people_of(parsed.all_cc()),
         subject: parsed.subject().map(clean_header).unwrap_or_default(),
         timestamp_ms: timestamp_ms(&parsed),
-        // The first in the block, the topmost: `header_raw` would give the last one, which
-        // the sender could have written.
+        // The first in the block, the topmost: `get` would give the last one, which the
+        // sender could have written.
         authentication: parsed
             .headers()
-            .iter()
-            .find(|h| h.name().eq_ignore_ascii_case("Authentication-Results"))
-            .and_then(|h| {
-                parsed
-                    .raw_message()
-                    .get(h.offset_start as usize..h.offset_end as usize)
+            .all("Authentication-Results")
+            .next()
+            .map(|header| {
+                String::from_utf8_lossy(header.raw_value())
+                    .trim()
+                    .to_string()
             })
-            .map(|raw| String::from_utf8_lossy(raw).trim().to_string())
             .unwrap_or_default(),
     })
 }
 
 /// A short preview from the start of a message, which may be cut off anywhere.
 pub fn snippet(partial_raw: &[u8]) -> String {
+    contained(|| read_snippet(partial_raw)).unwrap_or_default()
+}
+
+fn read_snippet(partial_raw: &[u8]) -> String {
     let Some(parsed) = parse(partial_raw) else {
         return String::new();
     };
-    // The parser leaves a part it never saw the end of undecoded, and out of its body
-    // lists, so the parts are walked here: the first plain text, else the first HTML.
+    // A part cut off by the end of the input still counts, wherever the body lists put it:
+    // the first plain text, else the first HTML.
     let mut html = None;
-    for part in &parsed.parts {
-        if is_attachment(part) {
+    for part in parsed.root().parts() {
+        if is_attachment(&part) {
             continue;
         }
-        let Some(text) = cut_text(part) else {
+        let Some(text) = cut_text(&part) else {
             continue;
         };
-        if matches!(part.body, PartType::Html(_)) || part.is_content_type("text", "html") {
+        if matches!(part.kind(), PartKind::Html) {
             html.get_or_insert(text);
         } else if part.content_type().is_none() || part.is_content_type("text", "plain") {
             return preview(&text);
@@ -192,82 +219,56 @@ pub fn snippet(partial_raw: &[u8]) -> String {
     .unwrap_or_default()
 }
 
-/// A text part's text, decoding it here when the cut left it raw.
+/// A text part's text, which the end of the input may have cut anywhere.
 fn cut_text(part: &MessagePart) -> Option<String> {
-    let (PartType::Text(text) | PartType::Html(text)) = &part.body else {
-        return None;
-    };
-    if !part.is_encoding_problem {
-        return Some(text.to_string());
-    }
-    let raw = text.as_bytes();
-    let encoding = part
-        .content_transfer_encoding()
-        .unwrap_or_default()
-        .trim()
-        .to_ascii_lowercase();
-    let bytes = match encoding.as_str() {
-        "quoted-printable" => {
-            // An escape cut in half would fail the whole part.
+    let text = match part.encoding() {
+        Encoding::QuotedPrintable if part.is_text() => {
+            // An escape cut in half would show as text.
+            let raw = part.raw_body();
             let end = raw
                 .iter()
                 .rposition(|&b| b == b'=')
                 .filter(|&at| raw.len() - at < 3)
                 .unwrap_or(raw.len());
-            mail_parser::decoders::quoted_printable::quoted_printable_decode(raw.get(..end)?)?
+            let bytes = Encoding::QuotedPrintable.decode(raw.get(..end)?);
+            charset_of(part).decode(&bytes).into_owned()
         }
-        "base64" => {
-            // Group by group, so padding mid-stream or a cut group only ends it early.
-            let clean: Vec<u8> = raw
-                .iter()
-                .copied()
-                .filter(|b| !b.is_ascii_whitespace())
-                .collect();
-            let mut bytes = Vec::with_capacity(clean.len() / 4 * 3);
-            for group in clean.as_chunks::<4>().0 {
-                match base64::engine::general_purpose::STANDARD.decode(group) {
-                    Ok(decoded) => bytes.extend(decoded),
-                    Err(_) => break,
-                }
-            }
-            bytes
-        }
-        _ => raw.to_vec(),
-    };
-    let decoder = part
-        .content_type()
-        .and_then(|ct| ct.attribute("charset"))
-        .and_then(|charset| {
-            mail_parser::decoders::charsets::map::charset_decoder(charset.as_bytes())
-        });
-    let text = match decoder {
-        Some(decode) => decode(&bytes),
-        None => String::from_utf8_lossy(&bytes).into_owned(),
+        _ => part.text()?.into_owned(),
     };
     // A character cut in half at the end.
     Some(text.trim_end_matches('\u{fffd}').to_string())
 }
 
+fn charset_of(part: &MessagePart) -> Charset {
+    part.content_type()
+        .and_then(|ct| ct.attribute("charset"))
+        .and_then(|label| Charset::from_label(label.as_bytes()))
+        .unwrap_or_default()
+}
+
 // ------------------------------------------------------------------ parsing
 
 fn parse(raw: &[u8]) -> Option<Parsed<'_>> {
-    // The parser's header accessors index the first part, so make sure there is one.
-    MessageParser::default()
-        .parse(raw)
-        .filter(|parsed| !parsed.parts.is_empty())
+    MessageParser::default().parse(raw)
 }
 
 /// Message-IDs in a header, each in angle brackets; malformed ones are dropped.
-fn ids(value: Option<&HeaderValue>) -> Vec<String> {
-    value
-        .and_then(HeaderValue::as_text_list)
-        .unwrap_or_default()
-        .iter()
+fn ids(list: Option<TextList>) -> Vec<String> {
+    list.iter()
+        .flat_map(|list| list.iter())
         .map(|id| id.trim().trim_start_matches('<').trim_end_matches('>'))
         .filter(|id| !id.is_empty())
         .map(|id| format!("<{id}>"))
         .filter(|id| is_message_id(id))
         .collect()
+}
+
+fn message_id(parsed: &Parsed) -> String {
+    let list = parsed
+        .headers()
+        .value("Message-ID")
+        .and_then(|value| value.as_text_list());
+    ids(list).into_iter().next().unwrap_or_default()
 }
 
 fn timestamp_ms(parsed: &Parsed) -> i64 {
@@ -278,9 +279,9 @@ fn timestamp_ms(parsed: &Parsed) -> i64 {
         .unwrap_or(0)
 }
 
-fn person_of(addr: &Addr) -> Person {
-    let address = addr.address().map(clean_header).unwrap_or_default();
-    let name = addr
+fn person_of(mailbox: Mailbox) -> Person {
+    let address = mailbox.address().map(clean_header).unwrap_or_default();
+    let name = mailbox
         .name()
         .map(|name| clean_header(name).trim_matches('"').trim().to_string())
         .unwrap_or_default();
@@ -288,11 +289,11 @@ fn person_of(addr: &Addr) -> Person {
     Person { name, address }
 }
 
-/// Everyone in some address headers who has a valid address.
-fn people_of<'a>(lists: impl IntoIterator<Item = &'a Address<'a>>) -> Vec<Person> {
+/// Everyone in some address headers who has a valid address, groups opened.
+fn people_of<'a>(lists: impl IntoIterator<Item = AddressList<'a>>) -> Vec<Person> {
     lists
         .into_iter()
-        .flat_map(Address::iter)
+        .flat_map(|list| list.mailboxes())
         .map(person_of)
         .filter(|p| is_address(&p.address))
         .collect()
@@ -302,7 +303,7 @@ fn people_of<'a>(lists: impl IntoIterator<Item = &'a Address<'a>>) -> Vec<Person
 fn from_of(parsed: &Parsed) -> Person {
     parsed
         .from()
-        .and_then(Address::first)
+        .and_then(|from| from.first())
         .map(person_of)
         .unwrap_or_default()
 }
@@ -317,7 +318,7 @@ fn sender_of(from: &Person) -> String {
 
 /// An address list as the composer's fields take it. A name that could split the list
 /// or break the address is left out.
-fn address_text<'a>(lists: impl IntoIterator<Item = &'a Address<'a>>) -> String {
+fn address_text<'a>(lists: impl IntoIterator<Item = AddressList<'a>>) -> String {
     people_of(lists)
         .into_iter()
         .map(|p| {
@@ -331,57 +332,72 @@ fn address_text<'a>(lists: impl IntoIterator<Item = &'a Address<'a>>) -> String 
         .join(", ")
 }
 
-/// The first HTML body, unless it is too large for the web view.
-fn html_of(parsed: &Parsed) -> Option<String> {
-    first_html(parsed)
-        .filter(|html| html.len() <= MAX_HTML_BYTES)
-        .map(str::to_string)
-}
-
-fn first_html<'a>(parsed: &'a Parsed) -> Option<&'a str> {
-    parsed
-        .html_body
-        .iter()
-        .filter_map(|&id| parsed.parts.get(id as usize))
-        .find_map(|part| match &part.body {
-            PartType::Html(html) => Some(html.as_ref()),
-            _ => None,
-        })
-}
-
-/// Prefers the plain-text alternative; otherwise converts HTML to text.
-fn body_text(parsed: &Parsed) -> String {
-    match first_plain(parsed) {
-        Some(text) => text.to_string(),
-        None => first_html(parsed).map(html_to_text).unwrap_or_default(),
+/// At most `max` bytes of `text`, cut at a character boundary.
+pub(crate) fn prefix(text: &str, max: usize) -> &str {
+    let mut end = max.min(text.len());
+    while !text.is_char_boundary(end) {
+        end -= 1;
     }
+    text.get(..end).unwrap_or_default()
 }
 
-fn first_plain<'a>(parsed: &'a Parsed) -> Option<&'a str> {
-    parsed
-        .text_body
-        .iter()
-        .filter_map(|&id| parsed.parts.get(id as usize))
-        .find_map(|part| match &part.body {
-            PartType::Text(text) => Some(text.as_ref()),
-            _ => None,
-        })
+/// A message's first plain text and first HTML, each decoded once.
+struct Body<'a> {
+    plain: Option<Cow<'a, str>>,
+    /// Never more than a few bytes past `MAX_HTML_BYTES`: a larger body is only read
+    /// as far as the reader goes.
+    html: Option<Cow<'a, str>>,
 }
 
-fn html_to_text(html: &str) -> String {
-    html2text::from_read(prefix(html, MAX_HTML_BYTES).as_bytes(), 10_000).unwrap_or_default()
-}
+impl<'a> Body<'a> {
+    fn of(parsed: &'a Parsed) -> Self {
+        let plain = parsed
+            .text_body()
+            .find(|part| matches!(part.kind(), PartKind::Text))
+            .and_then(|part| part.text());
+        // A character is at most 4 bytes, so a prefix this long is past the limit exactly
+        // when the whole body is.
+        let html = parsed
+            .html_body()
+            .find(|part| matches!(part.kind(), PartKind::Html))
+            .and_then(|part| part.text_prefix_bytes(MAX_HTML_BYTES + 4));
+        Body { plain, html }
+    }
 
-/// The message as styled blocks: the HTML alternative when it has one (it carries
-/// the formatting), otherwise the plain text.
-fn body_blocks(parsed: &Parsed) -> Vec<crate::rich::Block> {
-    if let Some(html) = first_html(parsed) {
-        let blocks = crate::rich::from_html(prefix(html, MAX_HTML_BYTES));
-        if !blocks.is_empty() {
-            return blocks;
+    /// The HTML, unless it is too large for the web view.
+    fn html(&self) -> Option<String> {
+        self.html
+            .as_deref()
+            .filter(|html| html.len() <= MAX_HTML_BYTES)
+            .map(str::to_string)
+    }
+
+    fn html_head(&self) -> Option<&str> {
+        self.html
+            .as_deref()
+            .map(|html| prefix(html, MAX_HTML_BYTES))
+    }
+
+    /// Prefers the plain-text alternative; otherwise converts HTML to text.
+    fn text(&self) -> String {
+        match (&self.plain, self.html_head()) {
+            (Some(text), _) => text.to_string(),
+            (None, Some(html)) => crate::rich::text_of_html(html),
+            (None, None) => String::new(),
         }
     }
-    crate::rich::from_text(paragraphs(&body_text(parsed)))
+
+    /// The message as styled blocks: the HTML alternative when it has one (it carries
+    /// the formatting), otherwise the plain text.
+    fn blocks(&self) -> Vec<crate::rich::Block> {
+        if let Some(html) = self.html_head() {
+            let blocks = crate::rich::from_html(html);
+            if !blocks.is_empty() {
+                return blocks;
+            }
+        }
+        crate::rich::from_text(paragraphs(&self.text()))
+    }
 }
 
 fn blocks_text(blocks: &[crate::rich::Block]) -> String {
@@ -412,7 +428,7 @@ fn preview(text: &str) -> String {
 /// A real attachment has a file name. Images embedded in the body (inline, with a
 /// Content-ID) are left out, as `gmail.rs` decides.
 fn is_attachment(part: &MessagePart) -> bool {
-    if matches!(part.body, PartType::Multipart(_)) {
+    if part.is_multipart() {
         return false;
     }
     if part
@@ -447,11 +463,12 @@ fn mime_of(part: &MessagePart, name: &str) -> String {
     }
 }
 
-/// One entry per attachment; its id is the part's place in the parser's part list.
+/// One entry per attachment. Its id is the part's place among the message's own parts
+/// (those of a forwarded message not counted), which saved drafts and queued mail keep.
 fn attachments(parsed: &Parsed, message_key: &str) -> Vec<Attachment> {
     parsed
-        .parts
-        .iter()
+        .root()
+        .parts()
         .enumerate()
         .filter(|(_, part)| is_attachment(part))
         .map(|(index, part)| {
@@ -459,44 +476,135 @@ fn attachments(parsed: &Parsed, message_key: &str) -> Vec<Attachment> {
             Attachment {
                 message_id: message_key.to_string(),
                 attachment_id: index.to_string(),
-                mime: mime_of(part, &name),
+                mime: mime_of(&part, &name),
                 name,
-                size: part.len() as u64,
+                size: part.decoded_len() as u64,
             }
         })
         .collect()
 }
 
-/// Replaces `cid:` image links in `html` with the image data from the message's parts.
-fn inline_images(html: &mut String, parsed: &Parsed) {
-    let mut budget = INLINE_IMAGE_BUDGET;
-    for part in &parsed.parts {
-        let Some(cid) = part
-            .content_id()
-            .map(|v| v.trim().trim_matches(['<', '>']).to_string())
-            .filter(|cid| !cid.is_empty())
-        else {
-            continue;
-        };
-        let mime = mime_of(part, "");
-        if !matches!(
-            mime.as_str(),
-            "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-        ) {
+/// `html` with its `cid:` image links replaced by the images among the message's parts.
+fn inline_images(html: &str, parsed: &Parsed) -> Option<String> {
+    let mut images: HashMap<String, (String, MessagePart)> = HashMap::new();
+    for part in parsed.root().parts() {
+        if !matches!(part.kind(), PartKind::Binary | PartKind::InlineBinary) {
             continue;
         }
-        if !html.contains(&format!("cid:{cid}")) {
+        let Some(cid) = part.content_id().and_then(content_id) else {
             continue;
-        }
-        let bytes = match &part.body {
-            PartType::Binary(bytes) | PartType::InlineBinary(bytes) => bytes.as_ref(),
-            _ => continue,
         };
-        if !inline_image(html, &cid, &mime, bytes, &mut budget) {
-            break;
+        let mime = mime_of(&part, "");
+        if is_inline_image(&mime) {
+            images.entry(cid).or_insert((mime, part));
         }
     }
+    inline_cid_images(html, &images, |_, (mime, part), room| {
+        // Measured before it is decoded, so an image that cannot fit costs nothing.
+        if base64_len(part.decoded_len()) > room {
+            return None;
+        }
+        Some(Embedded {
+            mime: mime.clone(),
+            bytes: part.decoded(),
+        })
+    })
 }
+
+/// A Content-ID header's value without its angle brackets, when there is one.
+pub(crate) fn content_id(header: &str) -> Option<String> {
+    Some(header.trim().trim_matches(['<', '>']).to_string()).filter(|cid| !cid.is_empty())
+}
+
+/// Image types a web view shows from a data URL.
+pub(crate) fn is_inline_image(mime: &str) -> bool {
+    matches!(
+        mime,
+        "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+    )
+}
+
+/// An image embedded in a message, for a `cid:` link.
+pub(crate) struct Embedded<'a> {
+    pub mime: String,
+    pub bytes: Cow<'a, [u8]>,
+}
+
+/// `html` with each `cid:` link whose whole id names one of `images` replaced by that image
+/// as a data URL, or `None` when nothing was replaced. `load` is asked at most once per
+/// image, with the room left (in data URL bytes, so it can refuse before fetching what
+/// could not fit). The copies together add at most `INLINE_IMAGE_BUDGET` bytes; links past
+/// that are left as they are.
+pub(crate) fn inline_cid_images<'a, T>(
+    html: &str,
+    images: &'a HashMap<String, T>,
+    mut load: impl FnMut(&'a str, &'a T, usize) -> Option<Embedded<'a>>,
+) -> Option<String> {
+    const SCHEME: &[u8] = b"cid:";
+    if images.is_empty() {
+        return None;
+    }
+    let bytes = html.as_bytes();
+    let mut urls: HashMap<&str, Option<String>> = HashMap::new();
+    let mut out = String::new();
+    let mut copied = 0;
+    let mut room = INLINE_IMAGE_BUDGET;
+    let mut at = 0;
+    while let Some(found) = bytes[at..]
+        .windows(SCHEME.len())
+        .position(|w| w.eq_ignore_ascii_case(SCHEME))
+    {
+        let link = at + found;
+        let start = link + SCHEME.len();
+        let end = html[start..]
+            .find(ends_cid)
+            .map_or(html.len(), |len| start + len);
+        at = start;
+        if link > 0 && bytes[link - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        let Some((cid, image)) = images.get_key_value(&html[start..end]) else {
+            continue;
+        };
+        let url = urls.entry(cid.as_str()).or_insert_with(|| {
+            load(cid, image, room).map(|image| {
+                format!(
+                    "data:{};base64,{}",
+                    image.mime,
+                    base64::engine::general_purpose::STANDARD.encode(&image.bytes)
+                )
+            })
+        });
+        let Some(left) = url.as_ref().and_then(|url| room.checked_sub(url.len())) else {
+            // Too large for what is left: not kept, as no later link can take it either.
+            *url = None;
+            continue;
+        };
+        room = left;
+        out.push_str(&html[copied..link]);
+        out.push_str(url.as_deref().unwrap_or_default());
+        copied = end;
+        at = end;
+    }
+    if copied == 0 {
+        return None;
+    }
+    out.push_str(&html[copied..]);
+    Some(out)
+}
+
+/// How long `bytes` bytes are in a data URL (base64, with its prefix).
+pub(crate) fn base64_len(bytes: usize) -> usize {
+    bytes.div_ceil(3).saturating_mul(4) + "data:image/webp;base64,".len()
+}
+
+/// Where a `cid:` link's id ends: at what ends an attribute value, a tag or a CSS `url()`.
+fn ends_cid(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>' | '(' | ')' | '\\' | '&')
+}
+
+#[cfg(test)]
+mod corpus;
 
 #[cfg(test)]
 mod tests {
@@ -518,6 +626,54 @@ mod tests {
 
     fn crlf(text: &str) -> Vec<u8> {
         text.replace('\n', "\r\n").into_bytes()
+    }
+
+    /// The size of the GCD worker threads GPUI's background executor runs on.
+    const SMALL_STACK: usize = 512 * 1024;
+
+    fn read_on_a_small_stack(raw: Vec<u8>) -> Message {
+        std::thread::Builder::new()
+            .stack_size(SMALL_STACK)
+            .spawn(move || message(&raw, "1"))
+            .unwrap()
+            .join()
+            .expect("reading the message overflowed its stack")
+            .unwrap()
+    }
+
+    fn html_message(html: &str) -> Message {
+        let raw =
+            format!("From: a@example.com\r\nContent-Type: text/html; charset=utf-8\r\n\r\n{html}");
+        message(raw.as_bytes(), "1").unwrap()
+    }
+
+    #[test]
+    fn html_at_the_size_limit_goes_to_the_web_view() {
+        let html = format!("{}é", "a".repeat(MAX_HTML_BYTES - 2));
+        assert_eq!(
+            html_message(&html).html.map(|h| h.len()),
+            Some(MAX_HTML_BYTES)
+        );
+    }
+
+    #[test]
+    fn html_a_character_past_the_size_limit_stays_in_the_native_reader() {
+        let html = format!("{}€", "a".repeat(MAX_HTML_BYTES));
+        let read = html_message(&html);
+        assert!(read.html.is_none() && !read.blocks.is_empty());
+    }
+
+    #[test]
+    fn multiparts_nested_past_the_parsers_limit_are_cut_rather_than_opened() {
+        let mut raw = String::from("From: a@example.com\r\n");
+        for level in 0..100_000 {
+            raw += &format!(
+                "Content-Type: multipart/mixed; boundary=\"d{level}\"\r\n\r\n--d{level}\r\n"
+            );
+        }
+        raw += "Content-Type: text/plain\r\n\r\nx\r\n";
+        let read = read_on_a_small_stack(raw.into_bytes());
+        assert!(read.blocks.is_empty() && read.attachments.is_empty());
     }
 
     #[test]
@@ -623,6 +779,86 @@ mod tests {
          \n\
          JVBERi0xLjQKaGVsbG8=\n\
          --mix--\n";
+
+    fn png(len: usize) -> HashMap<String, Vec<u8>> {
+        HashMap::from([("a".to_string(), vec![7u8; len])])
+    }
+
+    fn inline(html: &str, images: &HashMap<String, Vec<u8>>) -> Option<String> {
+        inline_cid_images(html, images, |_, bytes, _| {
+            Some(Embedded {
+                mime: "image/png".into(),
+                bytes: Cow::Borrowed(bytes),
+            })
+        })
+    }
+
+    #[test]
+    fn one_image_named_400_000_times_stays_within_the_budget() {
+        let html = "<img src=cid:a>".repeat(400_000);
+        let inlined = inline(&html, &png(10 * 1024)).unwrap();
+        assert!(inlined.len() <= html.len() + INLINE_IMAGE_BUDGET);
+        let copies = inlined.matches("data:image/png;base64,").count();
+        // As many as fit, and the rest left as links.
+        assert!(copies > 200, "{copies}");
+        assert_eq!(copies + inlined.matches("cid:a").count(), 400_000);
+    }
+
+    #[test]
+    fn an_image_asked_for_many_times_is_loaded_once() {
+        let images = png(16);
+        let mut loads = 0;
+        let html = "<img src=\"cid:a\"><img src='cid:a'>".repeat(50);
+        let inlined = inline_cid_images(&html, &images, |_, bytes, _| {
+            loads += 1;
+            Some(Embedded {
+                mime: "image/png".into(),
+                bytes: Cow::Borrowed(bytes),
+            })
+        })
+        .unwrap();
+        assert_eq!(loads, 1);
+        assert!(!inlined.contains("cid:"));
+    }
+
+    #[test]
+    fn only_a_link_to_the_whole_id_is_replaced() {
+        let html = "<img src=\"cid:ab\"><img src=\"cid:a\"> acid:a url(cid:a) CID:a";
+        let inlined = inline(html, &png(3)).unwrap();
+        assert!(inlined.contains("src=\"cid:ab\""));
+        assert!(inlined.contains("acid:a"));
+        assert_eq!(inlined.matches("data:image/png;base64,BwcH").count(), 3);
+        assert_eq!(inline("<img src=\"cid:b\">", &png(3)), None);
+    }
+
+    #[test]
+    fn an_image_that_cannot_fit_is_never_loaded() {
+        let half = INLINE_IMAGE_BUDGET / 2;
+        let images: HashMap<String, usize> =
+            [("a".to_string(), half), ("b".to_string(), half)].into();
+        let mut loaded = Vec::new();
+        let html = "<img src=cid:a><img src=cid:b>";
+        let inlined = inline_cid_images(html, &images, |cid, size, room| {
+            // What a loader that knows the size first does: refuse what cannot fit.
+            if base64_len(*size) > room {
+                return None;
+            }
+            loaded.push(cid.to_string());
+            Some(Embedded {
+                mime: "image/png".into(),
+                bytes: vec![0; *size].into(),
+            })
+        })
+        .unwrap();
+        assert_eq!(loaded, ["a"]);
+        assert!(inlined.ends_with("<img src=cid:b>"));
+    }
+
+    #[test]
+    fn an_image_larger_than_the_budget_is_left_as_a_link() {
+        let html = "<img src=\"cid:a\">";
+        assert_eq!(inline(html, &png(INLINE_IMAGE_BUDGET)), None);
+    }
 
     #[test]
     fn mixed_message_lists_real_attachments_and_inlines_images() {

@@ -2,6 +2,7 @@
 name = "nimbra-core"
 version = "0.1.3"
 edition = "2024"
+rust-version = "1.98"
 description = "Nimbra's mail engine, without any UI: providers (Gmail, Microsoft, IMAP and SMTP), MIME, discovery, the encrypted store, sending, contacts, signatures and preferences."
 license = "MIT"
 publish = false
@@ -23,7 +24,7 @@ keyring = { version = "3", features = ["apple-native", "windows-native"] }
 imap = { version = "=3.0.0-alpha.15", default-features = false }
 # Its protocol types (folder attributes, appended UIDs), which it does not re-export.
 imap-proto = "0.16"
-mail-parser = { version = "0.11", features = ["full_encoding"] }
+mail-parser = { version = "1.0.2", features = ["full_encoding"] }
 # The same TLS stack ureq uses, for IMAP and SMTP.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
 scraper = "0.29.0"

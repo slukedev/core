@@ -4,8 +4,15 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Breaking
+- Both crates need Rust 1.98 (`rust-version = "1.98"`): mail-parser 1, which the engine now parses mail with, needs it.
+
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
+- `rich::text_of_html`: the text of an HTML body, a paragraph to a line, quoted history and form text included. Mail with only an HTML part is quoted and previewed through it.
+
+### Changed
+- MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
 
 ### Fixed
 - A panic while a lock was held no longer makes every later use of that lock panic too (contacts, IMAP and Microsoft connections, the settings writer): what the locks guard stays usable.

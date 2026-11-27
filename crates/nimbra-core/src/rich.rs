@@ -121,9 +121,33 @@ fn find_urls(text: &str) -> Vec<Range<usize>> {
 
 // ------------------------------------------------------------------ html
 
+/// The blocks of an HTML message, or none if reading it failed.
 pub fn from_html(html: &str) -> Vec<Block> {
+    build(html, false)
+}
+
+/// The text of an HTML body, a paragraph to a line, quoted history and form text included:
+/// for quoting it in a reply, and for mail whose every block the reader hides.
+pub fn text_of_html(html: &str) -> String {
+    build(html, true)
+        .iter()
+        .map(|block| block.text.as_str())
+        .filter(|text| !text.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+/// The blocks of `html`, or none if reading it panicked.
+fn build(html: &str, everything: bool) -> Vec<Block> {
+    crate::contain::contained(|| read_html(html, everything)).unwrap_or_default()
+}
+
+fn read_html(html: &str, everything: bool) -> Vec<Block> {
     let document = Html::parse_document(html);
-    let mut builder = Builder::default();
+    let mut builder = Builder {
+        everything,
+        ..Builder::default()
+    };
     builder.walk(document.root_element());
     builder.flush();
     builder.blocks
@@ -166,7 +190,14 @@ struct Builder {
     lists: Vec<Option<u32>>,
     /// Marker waiting for the first text of the current list item.
     marker: Option<String>,
+    /// Keeps quoted history and the text of forms, which the reader leaves out.
+    everything: bool,
 }
+
+/// Skipped even when the text is wanted in full: never text a person reads.
+const NEVER_TEXT: &[&str] = &[
+    "script", "style", "head", "title", "meta", "link", "noscript", "template",
+];
 
 const SKIPPED: &[&str] = &[
     "script", "style", "head", "title", "meta", "link", "svg", "noscript", "template", "iframe",
@@ -230,14 +261,19 @@ impl Builder {
     fn element<'a>(&mut self, element: ElementRef<'a>, steps: &mut Vec<Step<'a>>) {
         let value = element.value();
         let name = value.name();
-        if SKIPPED.contains(&name) || is_hidden(value.attr("style")) {
+        if is_hidden(value.attr("style")) {
             return;
         }
-        // Gmail wraps the quoted earlier messages in these; the thread view shows them
-        // as their own messages instead.
-        if value
-            .classes()
-            .any(|c| c == "gmail_quote" || c == "gmail_extra")
+        if self.everything {
+            if NEVER_TEXT.contains(&name) {
+                return;
+            }
+        } else if SKIPPED.contains(&name)
+            // Gmail wraps the quoted earlier messages in these; the thread view shows
+            // them as their own messages instead.
+            || value
+                .classes()
+                .any(|c| c == "gmail_quote" || c == "gmail_extra")
         {
             return;
         }
