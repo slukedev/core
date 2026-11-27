@@ -32,6 +32,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `contacts::account`: the mail account's own contacts, Google's (People API: contacts and "Other contacts", with sync tokens) and Microsoft's (Outlook contacts through Graph), synced into the account's store at most daily (`Index`, `sync_google`, `sync_microsoft`, `graph_get`), with photo links for the people shown. `Provider::contacts_get`, `gmail::Client::contacts_get`, `microsoft::Tokens::graph_access_token` and `microsoft::SignIn::start_with` (consent for Graph's contacts, `GRAPH_CONTACTS`). `AccountRef::contact_pictures`: the user turned the account's contacts on.
 - `contacts::Contact` and `Contacts::set_people`: the people of the user's address books join the suggestions, after the people written to, lending their names.
 - `cleared`: each account's day, kept in its store (`cleared::RECORD`): the threads it cleared from its inbox today (Done, Trash, Archive, Snooze, Spam or Move, each counted once, an undone one uncounted), the week before, when the inbox reached zero, and the run of days it did (`Day`, `streak_of_all` for every account together); `Inbox` and `left` for how many threads the inbox still holds. Pure: the caller passes the local date it reads when it asks.
+- `Provider::inbox_threads`: every thread in the inbox where the server or a whole index can say (Gmail's label count; IMAP once its index holds the inbox back to its first message).
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
@@ -53,6 +54,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Signing out on purpose (`accounts::sign_out`) revokes the Google refresh token, so a copy of it taken earlier stops working too. The Swift API's `removeAccount` still only deletes what the device keeps (its documented behaviour).
 - Brand logos are no longer shown for mail whose authentication a server other than Google's could have written: `brand_domain` (and `mail::dmarc_domain`) come only from Google's own topmost `Authentication-Results` (`mx.google.com`) when DMARC passed for the From domain, for Gmail accounts and IMAP accounts on `imap.gmail.com`. On a server that adds no header of its own, the sender writes the topmost one, so a forged From could show a real brand's logo. This also removes logos for other IMAP accounts in the iOS app.
 - A brand logo with an `<image>` (which could draw local files), a DTD, or more than 16 `<use>` references is refused.
+- IMAP: whether the server files sent mail in Sent itself is learnt once per connection, so later sends do not wait 1.5 s to look. A send from Drafts whose answer was lost and whose message is already in Sent is not delivered again; only its draft is removed.
 
 ## [0.1.3] - 2026-11-27
 

@@ -309,6 +309,8 @@ pub struct Client {
     store: Mutex<Option<Arc<Store>>>,
     raw: Mutex<VecDeque<(String, Arc<Vec<u8>>)>>,
     writes: AtomicU64,
+    /// Whether the server files what it sends in Sent itself, once a send has shown it.
+    files_sent: Mutex<Option<bool>>,
     /// Shared with the IDLE thread.
     watch: Arc<Watch>,
 }
@@ -399,6 +401,7 @@ impl Client {
             store: Mutex::new(None),
             raw: Mutex::new(VecDeque::new()),
             writes: AtomicU64::new(0),
+            files_sent: Mutex::new(None),
             watch: Arc::default(),
         }
     }
@@ -589,10 +592,7 @@ impl Client {
                 .highest_mod_seq
                 .filter(|_| connection.abilities.condstore),
         };
-        let mut known = self
-            .state
-            .lock()
-            .unwrap()
+        let mut known = locked(&self.state)
             .folders
             .get(&folder.name)
             .cloned()
@@ -679,13 +679,7 @@ impl Client {
 
     /// Indexes up to `MORE` older messages of a folder. False when it has no more.
     fn extend_folder(&self, connection: &mut Connection, folder: &Folder) -> Result<bool> {
-        let known = self
-            .state
-            .lock()
-            .unwrap()
-            .folders
-            .get(&folder.name)
-            .cloned();
+        let known = locked(&self.state).folders.get(&folder.name).cloned();
         let Some(mut known) = known else {
             self.sync_folder(connection, folder)?;
             return Ok(true);
@@ -795,12 +789,7 @@ impl Client {
     /// Makes sure the folders are indexed (once each), and keeps the index.
     fn ensure_indexed(&self, connection: &mut Connection, folders: &[Folder]) -> Result<()> {
         for folder in folders {
-            let indexed = self
-                .state
-                .lock()
-                .unwrap()
-                .folders
-                .contains_key(&folder.name);
+            let indexed = locked(&self.state).folders.contains_key(&folder.name);
             if !indexed {
                 self.sync_folder(connection, folder)?;
             }
@@ -1286,12 +1275,22 @@ impl Client {
 
     /// Whether Sent already has a message (servers that file what they send themselves).
     fn in_sent(&self, message_id: &str) -> Result<bool> {
+        Ok(self.sent_has(message_id)?.unwrap_or(true))
+    }
+
+    /// Whether a message with this id is certainly in Sent.
+    fn filed_in_sent(&self, message_id: &str) -> bool {
+        self.sent_has(message_id).ok().flatten().unwrap_or(false)
+    }
+
+    /// Whether Sent has a message with this id; `None` when there is no Sent folder.
+    fn sent_has(&self, message_id: &str) -> Result<Option<bool>> {
         self.with(true, |connection| {
             let Some(folder) = self.folder(connection, Role::Sent)? else {
-                return Ok(true);
+                return Ok(None);
             };
             Self::select(connection, &folder.name)?;
-            Ok(find_by_message_id(connection, message_id)?.is_some())
+            Ok(Some(find_by_message_id(connection, message_id)?.is_some()))
         })
     }
 
@@ -1337,9 +1336,23 @@ impl Client {
             }
         })?;
         self.writes.fetch_add(1, Ordering::Relaxed);
-        // Sent: some servers file it themselves a moment later.
-        std::thread::sleep(Duration::from_millis(1500));
-        if !self.in_sent(message_id).unwrap_or(true) {
+        let files_sent = *locked(&self.files_sent);
+        let file_it = match files_sent {
+            Some(files) => !files,
+            // Some servers file it themselves, a moment later. Seen once, that is known
+            // for the next send, which then need not wait.
+            None => {
+                std::thread::sleep(Duration::from_millis(1500));
+                match self.in_sent(message_id) {
+                    Ok(found) => {
+                        *locked(&self.files_sent) = Some(found);
+                        !found
+                    }
+                    Err(_) => false,
+                }
+            }
+        };
+        if file_it {
             let _ = self.append(Role::Sent, raw, message_id, &[::imap::types::Flag::Seen]);
         }
         Ok(())
@@ -1586,10 +1599,7 @@ impl Provider for Client {
         }
         let mut messages = Vec::new();
         for (folder, uid, entry) in chosen.into_values() {
-            let validity = self
-                .state
-                .lock()
-                .unwrap()
+            let validity = locked(&self.state)
                 .folders
                 .get(&folder.name)
                 .map_or(0, |k| k.uid_validity);
@@ -1637,9 +1647,7 @@ impl Provider for Client {
                     .collect::<HashSet<_>>()
                     .into_iter()
                     .collect();
-                self.state
-                    .lock()
-                    .unwrap()
+                locked(&self.state)
                     .origins
                     .insert(id.to_string(), from.clone());
                 let remove: Vec<&str> = from.iter().map(String::as_str).collect();
@@ -1651,10 +1659,7 @@ impl Provider for Client {
                 } else {
                     "SPAM"
                 };
-                let back = self
-                    .state
-                    .lock()
-                    .unwrap()
+                let back = locked(&self.state)
                     .origins
                     .remove(id)
                     .filter(|o| !o.is_empty())
@@ -1685,10 +1690,7 @@ impl Provider for Client {
                     text: "That draft is not here any more.".into(),
                 })
             })?;
-        let validity = self
-            .state
-            .lock()
-            .unwrap()
+        let validity = locked(&self.state)
             .folders
             .get(&folder.name)
             .map_or(0, |k| k.uid_validity);
@@ -1747,11 +1749,18 @@ impl Provider for Client {
         for list in [&draft.to, &draft.cc, &draft.bcc] {
             recipients.extend(crate::mail::addresses(list).map_err(crate::mail::before_sending)?);
         }
-        let message_id = header_message_id(&raw)
-            .map_or_else(|| crate::mail::new_message_id(&self.email), Ok)
-            .map_err(crate::mail::before_sending)?;
-        let sent = crate::mail::without_bcc(&raw);
-        self.deliver(&sent, &recipients, &message_id)?;
+        let kept_id = header_message_id(&raw);
+        // Sent before, with the answer lost on the way: only the draft is left to remove.
+        let delivered = kept_id
+            .as_deref()
+            .is_some_and(|message_id| self.filed_in_sent(message_id));
+        if !delivered {
+            let message_id = kept_id
+                .map_or_else(|| crate::mail::new_message_id(&self.email), Ok)
+                .map_err(crate::mail::before_sending)?;
+            let sent = crate::mail::without_bcc(&raw);
+            self.deliver(&sent, &recipients, &message_id)?;
+        }
         if let Err(error) = self.delete_draft(id)
             && !crate::mail::is_gone(&error)
         {
@@ -1962,6 +1971,36 @@ impl Provider for Client {
         });
         result.unwrap_or_default()
     }
+
+    /// Counted from the index, only once it holds the inbox back to its first message.
+    fn inbox_threads(&self) -> Option<u32> {
+        self.with(true, |connection| {
+            let shown = self.view_folders(connection, View::Inbox, None)?;
+            if !whole(&locked(&self.state), &shown) {
+                return Ok(None);
+            }
+            let all = self.the_folders_for(connection, View::Inbox, None)?;
+            self.ensure_indexed(connection, &all)?;
+            let threads = self
+                .rows(&all, false)
+                .iter()
+                .filter(|row| self.in_view(row, View::Inbox, None, &shown))
+                .count();
+            Ok(u32::try_from(threads).ok())
+        })
+        .ok()
+        .flatten()
+    }
+}
+
+/// Whether every one of these folders is indexed back to its first message.
+fn whole(state: &State, folders: &[Folder]) -> bool {
+    folders.iter().all(|folder| {
+        state
+            .folders
+            .get(&folder.name)
+            .is_some_and(|known| known.complete)
+    })
 }
 
 // ------------------------------------------------------------------ helpers
@@ -2867,7 +2906,7 @@ mod tests {
             smtp: crate::servers::Server::new("smtp.example.com", 587, Security::StartTls),
         };
         let result = sign_in(&servers, secret, Some("acct"), stream).map(|_| ());
-        let sent = String::from_utf8(sent.lock().unwrap().clone()).unwrap();
+        let sent = String::from_utf8(locked(&sent).clone()).unwrap();
         (result, sent)
     }
 
@@ -3224,6 +3263,74 @@ mod tests {
             flagged: false,
             dmarc_domain: None,
         }
+    }
+
+    #[test]
+    fn a_sent_row_is_about_its_first_recipient() {
+        let sent = Folder {
+            name: "Sent".into(),
+            role: Role::Sent,
+        };
+        let mut mine = entry("<a@x>", "t", 1, true);
+        mine.to = vec![
+            Person {
+                name: "Bo".into(),
+                address: " Bo@Example.org ".into(),
+            },
+            Person {
+                name: "Cy".into(),
+                address: "cy@example.org".into(),
+            },
+        ];
+        assert_eq!(
+            summary("t", &[(&sent, &mine)], true)
+                .sender_address
+                .trim()
+                .to_lowercase(),
+            "bo@example.org"
+        );
+        assert_ne!(
+            summary("t", &[(&sent, &mine)], false)
+                .sender_address
+                .trim()
+                .to_lowercase(),
+            "bo@example.org"
+        );
+    }
+
+    #[test]
+    fn the_inbox_is_counted_only_from_a_whole_index() {
+        let inbox = Folder {
+            name: "INBOX".into(),
+            role: Role::Inbox,
+        };
+        let mut state = State::default();
+        assert!(!whole(&state, std::slice::from_ref(&inbox)));
+        state.folders.insert("INBOX".into(), Indexed::default());
+        assert!(!whole(&state, std::slice::from_ref(&inbox)));
+        state.folders.get_mut("INBOX").unwrap().complete = true;
+        assert!(whole(&state, std::slice::from_ref(&inbox)));
+        assert!(whole(&state, &[]));
+    }
+
+    #[test]
+    fn a_sent_rows_recipient_is_read_from_its_header_block() {
+        let sent = Folder {
+            name: "Sent".into(),
+            role: Role::Sent,
+        };
+        let headers = crate::mime::headers(
+            b"Message-ID: <a@x>\r\nTo: =?UTF-8?Q?J=C3=BCrgen?= <Jurgen@Example.org>, cy@example.org\r\nSubject: t\r\n\r\n",
+        )
+        .unwrap();
+        let mut mine = entry("<a@x>", "t", 1, true);
+        mine.to = headers.to;
+        assert_eq!(
+            summary("t", &[(&sent, &mine)], true)
+                .sender_address
+                .to_lowercase(),
+            "jurgen@example.org"
+        );
     }
 
     #[test]
