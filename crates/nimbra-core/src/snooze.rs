@@ -164,7 +164,8 @@ pub fn carry_out_due<G>(
         }
         if let Some(client) = client_of(item.account.as_deref()) {
             let _working = working();
-            crate::scheduled::send(store, &**client, &item.draft_id);
+            // One that may have gone out waits to be told about when its account is shown.
+            crate::scheduled::send(store, &**client, &item.draft_id, false);
         }
     }
     back

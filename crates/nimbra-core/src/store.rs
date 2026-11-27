@@ -1,11 +1,16 @@
-//! The local mail store: what Nimbra has already fetched, kept on disk so the app opens
-//! straight into your mail instead of waiting on Gmail.
+//! An encrypted local store for mail: cached message lists and the like live on disk, so
+//! Nimbra starts fast and works offline.
 //!
 //! Everything is encrypted (ChaCha20-Poly1305) with a 256-bit key that is generated on
 //! first use and kept only in the system keychain, so the files on disk (and in backups)
-//! are unreadable on their own. Each record is one file, written atomically (temporary file
-//! then rename) with permissions limited to the user. Signing out deletes both the files
-//! and the key.
+//! are unreadable on their own. Each record is one file, written atomically (its own
+//! temporary file, then rename) with permissions limited to the user. Signing out deletes
+//! both the files and the key.
+//!
+//! Records hold either mail fetched from the server, which can always be fetched again, or
+//! the user's own work that exists nowhere else yet (`is_own`): a message being sent, the
+//! offline queue, send later, snoozes, blocked senders. Those are flushed to the disk before a write counts as done, and survive
+//! clearing the mail kept here.
 //!
 //! The main thread never writes or waits: it hands records to one writer thread
 //! (`save_soon`, `update_soon`), which writes them in the order they were handed over, the
@@ -15,18 +20,23 @@
 
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
+use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Condvar, LazyLock, Mutex, MutexGuard, OnceLock, PoisonError, mpsc};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, OnceLock, PoisonError, mpsc};
+use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
 use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
+use futures::channel::oneshot;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+
+use crate::contain::locked;
 
 const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "store-key";
@@ -34,18 +44,22 @@ const KEYCHAIN_USER: &str = "store-key";
 const FORMAT: u8 = 2;
 /// The size of a saved empty list: format, nonce, `[]`, and the cipher's tag.
 const EMPTY_LIST: u64 = 1 + 12 + 2 + 16;
-
-/// One key is made at a time: a second would replace the one just written with.
-static MAKING_KEY: Mutex<()> = Mutex::new(());
-/// The accounts whose key could not be read when it was last asked for.
-static UNREADABLE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+const WRITER: &str = "nimbra-store";
+/// A temporary file this old was left by a write that never finished (the app was killed),
+/// not by another copy of Nimbra writing right now: those are seconds old at most.
+const STALE_TEMP: Duration = Duration::from_secs(60 * 60);
 /// The writer's lane for what changes every record (no record has an empty name).
 const EVERY_RECORD: &str = "";
 /// How long a read waits for the writer before it reads what is on disk all the same.
 const READ_WAIT: Duration = Duration::from_secs(10);
 
+/// One key is made at a time: a second would replace the one just written with.
+static MAKING_KEY: Mutex<()> = Mutex::new(());
+/// The accounts whose key could not be read when it was last asked for.
+static UNREADABLE: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 static LANES: LazyLock<Mutex<HashMap<PathBuf, Lane>>> = LazyLock::new(Default::default);
-/// Held while a record is written, so that a change reads the copy before it.
+/// Held while a record's file is replaced or removed, and by `update` for as long as it
+/// reads, changes and writes it, by every store of the folder.
 static RECORDS: LazyLock<Mutex<HashMap<PathBuf, Arc<Mutex<()>>>>> = LazyLock::new(Default::default);
 /// The snapshot each record saved with `save_newest` has.
 static NEWEST: LazyLock<Mutex<HashMap<PathBuf, u64>>> = LazyLock::new(Default::default);
@@ -55,8 +69,12 @@ thread_local! {
     static ON_WRITER: Cell<bool> = const { Cell::new(false) };
 }
 
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+/// The user's own work, as opposed to mail that can be fetched again: flushed to the disk
+/// on every write, and kept when the mail kept on this Mac is cleared.
+pub fn is_own(name: &str) -> bool {
+    name.starts_with("sending-")
+        || name.starts_with("due-")
+        || matches!(name, "outbox" | "scheduled" | "snoozed" | "blocked")
 }
 
 type Task = Box<dyn FnOnce() + Send>;
@@ -79,8 +97,8 @@ impl Writer {
     }
 
     fn global() -> Arc<Self> {
-        static WRITER: OnceLock<Arc<Writer>> = OnceLock::new();
-        WRITER.get_or_init(Writer::new).clone()
+        static GLOBAL: OnceLock<Arc<Writer>> = OnceLock::new();
+        GLOBAL.get_or_init(Writer::new).clone()
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -101,7 +119,7 @@ impl Writer {
             let (sender, tasks) = mpsc::channel::<Task>();
             let writer = Arc::downgrade(self);
             let started = std::thread::Builder::new()
-                .name("nimbra-store".into())
+                .name(WRITER.into())
                 .spawn(move || {
                     ON_WRITER.set(true);
                     for task in tasks {
@@ -113,8 +131,9 @@ impl Writer {
                         }
                     }
                 });
-            if started.is_ok() {
-                *queue = Some(sender);
+            match started {
+                Ok(_) => *queue = Some(sender),
+                Err(_) => eprintln!("nimbra: the store's writer did not start; writing in place"),
             }
         }
         let task = match queue.as_ref() {
@@ -126,9 +145,15 @@ impl Writer {
         };
         drop(queue);
         // No thread to write on: written here rather than lost.
-        task();
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
         locked(&self.counts).1 += 1;
         self.done.notify_all();
+    }
+
+    /// Whether something handed over is not written yet.
+    fn busy(&self) -> bool {
+        let counts = locked(&self.counts);
+        counts.1 < counts.0
     }
 
     /// Waits until everything handed over so far is written, or `deadline`. Whether it was.
@@ -162,6 +187,11 @@ impl Writer {
 /// Whether everything was.
 pub fn flush(deadline: Instant) -> bool {
     Writer::global().flush(deadline)
+}
+
+/// Whether a record handed to the writer is not on disk yet.
+pub fn writing() -> bool {
+    Writer::global().busy()
 }
 
 /// `flush` for the writer of one store (tests have writers of their own).
@@ -260,23 +290,26 @@ impl Store {
     fn open_with(dir: PathBuf, key: &[u8; 32], writer: Arc<Writer>) -> Result<Self> {
         std::fs::create_dir_all(&dir).context("creating the mail store folder")?;
         restrict(&dir, 0o700);
-        remove_stale_writes(&dir);
+        remove_stale_temps(&dir);
         Ok(Self {
             dir,
-            cipher: ChaCha20Poly1305::new(Key::from_slice(key)),
+            cipher: ChaCha20Poly1305::new(&Key::from(*key)),
             writer,
         })
+    }
+
+    /// The folder, for tests elsewhere.
+    #[cfg(test)]
+    pub fn dir(&self) -> &Path {
+        &self.dir
     }
 
     /// A store in a fresh temporary folder, for tests elsewhere.
     #[cfg(any(test, feature = "test-support"))]
     pub fn temp() -> Self {
-        let mut id = [0u8; 8];
-        getrandom::getrandom(&mut id).unwrap();
-        let name: String = id.iter().map(|b| format!("{b:02x}")).collect();
         Self::open_at(
-            std::env::temp_dir().join(format!("nimbra-test-{name}")),
-            &[7; 32],
+            std::env::temp_dir().join(format!("nimbra-test-{}", random_suffix().unwrap())),
+            &[9; 32],
         )
         .unwrap()
     }
@@ -303,44 +336,54 @@ impl Store {
 
     /// Saves a record under `name`, replacing any previous one, after what was handed to
     /// the writer for it. Blocking.
-    pub fn save<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
-        self.wait_for_writer(name, None);
-        holding(&self.key(name), || self.write(name, value))
+    pub fn save<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<()> {
+        self.save_if(name, value, || true).map(drop)
     }
 
-    fn write<T: Serialize>(&self, name: &str, value: &T) -> Result<()> {
+    /// Saves a record unless `wanted`, asked under the record's lock just before the new file
+    /// takes the old one's place, says no: a write that lost a race, or whose record was
+    /// removed meanwhile, never lands. Whether it landed. Blocking.
+    pub fn save_if<T: Serialize + ?Sized>(
+        &self,
+        name: &str,
+        value: &T,
+        wanted: impl FnOnce() -> bool,
+    ) -> Result<bool> {
+        self.wait_for_writer(name, None);
         let path = self.path(name)?;
-        let plain = serde_json::to_vec(value)?;
-        let mut nonce = [0u8; 12];
-        getrandom::getrandom(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
-        // The record name is bound in as associated data, so one record cannot be swapped
-        // in for another.
-        let sealed = self
-            .cipher
-            .encrypt(
-                Nonce::from_slice(&nonce),
-                chacha20poly1305::aead::Payload {
-                    msg: &plain,
-                    aad: name.as_bytes(),
-                },
-            )
-            .map_err(|_| anyhow!("encrypting the mail store failed"))?;
-        let mut file = Vec::with_capacity(1 + nonce.len() + sealed.len());
-        file.push(FORMAT);
-        file.extend_from_slice(&nonce);
-        file.extend_from_slice(&sealed);
-        // A temporary file of its own: two writes of a record never share one.
-        let temp = path.with_extension(format!("{}.tmp", random_suffix()?));
-        let written = std::fs::write(&temp, &file)
-            .and_then(|()| {
-                restrict(&temp, 0o600);
-                std::fs::rename(&temp, &path)
-            })
-            .context("writing the mail store");
-        if written.is_err() {
-            let _ = std::fs::remove_file(&temp);
+        let temp = self.stage(name, &path, &self.seal(name, value)?)?;
+        let rename = holding(&self.key(name), || {
+            wanted().then(|| std::fs::rename(&temp, &path))
+        });
+        self.landed(name, &temp, rename)
+    }
+
+    /// Writes a record now, on whatever thread holds it.
+    fn write<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<()> {
+        let path = self.path(name)?;
+        let temp = self.stage(name, &path, &self.seal(name, value)?)?;
+        self.landed(name, &temp, Some(std::fs::rename(&temp, &path)))
+            .map(drop)
+    }
+
+    /// After a staged file took its record's place, or did not.
+    fn landed(&self, name: &str, temp: &Path, rename: Option<std::io::Result<()>>) -> Result<bool> {
+        match rename {
+            Some(Ok(())) => {
+                if is_own(name) {
+                    sync_dir(&self.dir);
+                }
+                Ok(true)
+            }
+            Some(Err(error)) => {
+                let _ = std::fs::remove_file(temp);
+                Err(error).context("writing the mail store")
+            }
+            None => {
+                let _ = std::fs::remove_file(temp);
+                Ok(false)
+            }
         }
-        written
     }
 
     /// Reads a record, after what was handed to the writer for it. Anything missing, from an
@@ -361,7 +404,7 @@ impl Store {
         let plain = self
             .cipher
             .decrypt(
-                Nonce::from_slice(&file[1..13]),
+                &Nonce::try_from(&file[1..13]).ok()?,
                 chacha20poly1305::aead::Payload {
                     msg: &file[13..],
                     aad: name.as_bytes(),
@@ -377,23 +420,25 @@ impl Store {
     }
 
     /// Saves a copy unless a newer one already is: background saves land in any order.
-    pub fn save_newest<T: Serialize>(&self, name: &str, value: &T, taken: u64) -> Result<()> {
-        self.wait_for_writer(name, None);
+    pub fn save_newest<T: Serialize + ?Sized>(
+        &self,
+        name: &str,
+        value: &T,
+        taken: u64,
+    ) -> Result<()> {
         let key = self.key(name);
-        holding(&key, || {
-            if locked(&NEWEST)
-                .get(&key)
-                .is_some_and(|saved| *saved > taken)
-            {
-                return Ok(());
+        self.save_if(name, value, || {
+            let mut newest = locked(&NEWEST);
+            if newest.get(&key).is_some_and(|saved| *saved > taken) {
+                return false;
             }
-            self.write(name, value)?;
-            locked(&NEWEST).insert(key.clone(), taken);
-            Ok(())
+            newest.insert(key.clone(), taken);
+            true
         })
+        .map(drop)
     }
 
-    /// Changes a record as it now is on disk. Blocking.
+    /// Changes a record as it now is on disk, and gives back what it became. Blocking.
     pub fn update<T: Serialize + DeserializeOwned + Default>(
         &self,
         name: &str,
@@ -432,12 +477,12 @@ impl Store {
         self: &Arc<Self>,
         name: &str,
         change: impl FnOnce(&mut T) -> R + Send + 'static,
-    ) -> futures::channel::oneshot::Receiver<Result<R>>
+    ) -> oneshot::Receiver<Result<R>>
     where
         T: Serialize + DeserializeOwned + Default,
         R: Send + 'static,
     {
-        let (answer, answered) = futures::channel::oneshot::channel();
+        let (answer, answered) = oneshot::channel();
         let taken = self.snapshot();
         self.hand_over(
             name,
@@ -460,8 +505,8 @@ impl Store {
     pub fn read_soon<T: DeserializeOwned + Send + 'static>(
         self: &Arc<Self>,
         name: &str,
-    ) -> futures::channel::oneshot::Receiver<Option<T>> {
-        let (answer, answered) = futures::channel::oneshot::channel();
+    ) -> oneshot::Receiver<Option<T>> {
+        let (answer, answered) = oneshot::channel();
         let taken = self.snapshot();
         // Marked as a change, so that a copy handed over before it is written, not replaced.
         self.hand_over(
@@ -474,10 +519,30 @@ impl Store {
         answered
     }
 
-    /// Deletes every stored record (keeps the key, so the store can be reused), after what
-    /// was handed to the writer before.
+    /// Deletes the mail kept here, after what was handed to the writer before: everything
+    /// but the user's own work (`is_own`), which exists nowhere else. Answers once done.
+    pub fn clear_mail_soon(self: &Arc<Self>) -> oneshot::Receiver<()> {
+        let (answer, answered) = oneshot::channel();
+        self.hand_over(
+            EVERY_RECORD,
+            |_| {},
+            move |store, _| {
+                clear_dir(&store.dir, true);
+                answer.send(()).ok();
+            },
+        );
+        answered
+    }
+
+    /// Deletes every stored record, the user's own work included (keeps the key, so the
+    /// store can be reused), after what was handed to the writer before: for a store that
+    /// turned out to hold another account's mail.
     pub fn clear_soon(self: &Arc<Self>) {
-        self.hand_over(EVERY_RECORD, |_| {}, |store, _| store.clear());
+        self.hand_over(
+            EVERY_RECORD,
+            |_| {},
+            |store, _| clear_dir(&store.dir, false),
+        );
     }
 
     fn hand_over(
@@ -568,7 +633,7 @@ impl Store {
 
     /// Claims a record for this process for as long as the file returned is open. `None`
     /// while someone has it.
-    pub fn claim(&self, name: &str) -> Option<std::fs::File> {
+    pub fn claim(&self, name: &str) -> Option<File> {
         let path = self.path(name).ok()?.with_extension("lock");
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create(true).truncate(false);
@@ -579,11 +644,23 @@ impl Store {
         Some(file)
     }
 
-    /// Deletes a record and its claim.
+    /// Deletes a record and its claim. Waits only for a write of it that is landing right
+    /// now, so that none lands after this; a copy of it still waiting for the writer is
+    /// dropped, as a newer one would be.
     pub fn remove(&self, name: &str) {
-        if let Ok(path) = self.path(name) {
+        let Ok(path) = self.path(name) else {
+            return;
+        };
+        if let Some(lane) = locked(&LANES).get_mut(&self.key(name)) {
+            lane.saved = self.snapshot();
+        }
+        holding(&self.key(name), || {
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("lock"));
+        });
+        if is_own(name) {
+            let dir = self.dir.clone();
+            std::thread::spawn(move || sync_dir(&dir));
         }
     }
 
@@ -594,49 +671,59 @@ impl Store {
         default_dir(account).is_ok_and(|dir| empty_list_at(&dir, name))
     }
 
-    fn clear(&self) {
-        if let Ok(entries) = std::fs::read_dir(&self.dir) {
-            for entry in entries.flatten() {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-
     fn path(&self, name: &str) -> Result<PathBuf> {
         record_path(&self.dir, name)
     }
-}
 
-/// What a write that never finished (the app was killed) left behind. Not a write of
-/// another copy of Nimbra that is under way: those are seconds old at most.
-fn remove_stale_writes(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    let stale = |entry: &std::fs::DirEntry| {
-        entry
-            .metadata()
-            .and_then(|meta| meta.modified())
-            .is_ok_and(|at| {
-                at.elapsed()
-                    .is_ok_and(|age| age > Duration::from_secs(3600))
-            })
-    };
-    for entry in entries.flatten() {
-        if entry
-            .file_name()
-            .to_str()
-            .is_some_and(|n| n.ends_with(".tmp"))
-            && stale(&entry)
-        {
-            let _ = std::fs::remove_file(entry.path());
+    fn seal<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<Vec<u8>> {
+        let plain = serde_json::to_vec(value)?;
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|e| anyhow!("no secure random source: {e}"))?;
+        // The record name is bound in as associated data, so one record cannot be swapped
+        // in for another.
+        let sealed = self
+            .cipher
+            .encrypt(
+                &Nonce::from(nonce),
+                chacha20poly1305::aead::Payload {
+                    msg: &plain,
+                    aad: name.as_bytes(),
+                },
+            )
+            .map_err(|_| anyhow!("encrypting the mail store failed"))?;
+        let mut file = Vec::with_capacity(1 + nonce.len() + sealed.len());
+        file.push(FORMAT);
+        file.extend_from_slice(&nonce);
+        file.extend_from_slice(&sealed);
+        Ok(file)
+    }
+
+    /// Writes the new file beside the record, under a name of its own, so that writes of
+    /// the same record at once never share one. The user's own work is flushed to the disk.
+    fn stage(&self, name: &str, path: &Path, sealed: &[u8]) -> Result<PathBuf> {
+        let temp = path.with_extension(format!("{}.tmp", random_suffix()?));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let written = options.open(&temp).and_then(|mut file| {
+            file.write_all(sealed)?;
+            if is_own(name) {
+                file.sync_all()?;
+            }
+            Ok(())
+        });
+        if let Err(error) = written {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error).context("writing the mail store");
         }
+        Ok(temp)
     }
 }
 
 fn random_suffix() -> Result<String> {
-    let mut id = [0u8; 6];
-    getrandom::getrandom(&mut id).map_err(|e| anyhow!("no secure random source: {e}"))?;
+    let mut id = [0u8; 8];
+    getrandom::fill(&mut id).map_err(|e| anyhow!("no secure random source: {e}"))?;
     Ok(id.iter().map(|b| format!("{b:02x}")).collect())
 }
 
@@ -659,6 +746,58 @@ fn empty_list_at(dir: &Path, name: &str) -> bool {
     // The size first: a full mailbox is megabytes, and this runs before the first frame.
     std::fs::metadata(&path).is_ok_and(|file| file.is_file() && file.len() == EMPTY_LIST)
         && std::fs::read(&path).is_ok_and(|file| file.first() == Some(&FORMAT))
+}
+
+/// Makes a rename or a removal in the folder survive a power cut, where the system can.
+fn sync_dir(dir: &Path) {
+    #[cfg(unix)]
+    if let Ok(folder) = File::open(dir) {
+        let _ = folder.sync_all();
+    }
+    #[cfg(not(unix))]
+    let _ = dir;
+}
+
+/// Deletes the files in a store's folder; with `keep_own`, not the user's own work, nor a
+/// write that is landing right now.
+fn clear_dir(dir: &Path, keep_own: bool) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let file = file.to_string_lossy();
+        let record = file.split('.').next().unwrap_or_default();
+        if keep_own && (is_own(record) || file.ends_with(".tmp")) {
+            continue;
+        }
+        let _ = std::fs::remove_file(entry.path());
+    }
+}
+
+fn remove_stale_temps(dir: &Path) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let stale = entry
+            .metadata()
+            .and_then(|meta| meta.modified())
+            .is_ok_and(|at| now.duration_since(at).is_ok_and(|age| age > STALE_TEMP));
+        if stale && entry.file_name().to_string_lossy().ends_with(".tmp") {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+}
+
+/// Signing out because the server stopped taking the sign-in: removes the mail kept here,
+/// but not the user's own work nor the key that protects it, so that signing in again to
+/// the same account carries on with what was waiting.
+pub fn wipe_mail(account: &str) {
+    if let Ok(dir) = default_dir(account) {
+        clear_dir(&dir, true);
+    }
 }
 
 /// Signing out: removes the stored mail and the key that protects it.
@@ -727,7 +866,7 @@ fn key_for(user: &str, dir: &Path) -> Result<[u8; 32]> {
         return Ok(key); // made meanwhile
     }
     let mut key = [0u8; 32];
-    getrandom::getrandom(&mut key).map_err(|e| anyhow!("no secure random source: {e}"))?;
+    getrandom::fill(&mut key).map_err(|e| anyhow!("no secure random source: {e}"))?;
     entry
         .set_password(&STANDARD.encode(key))
         .context("saving the mail store key to the keychain")?;
@@ -774,12 +913,69 @@ mod tests {
     fn temp_store(key: u8) -> Store {
         let mut dir = std::env::temp_dir();
         let mut id = [0u8; 8];
-        getrandom::getrandom(&mut id).unwrap();
+        getrandom::fill(&mut id).unwrap();
         dir.push(format!(
             "nimbra-store-test-{}",
             STANDARD.encode(id).replace(['/', '+', '='], "")
         ));
         Store::open_at(dir, &[key; 32]).unwrap()
+    }
+
+    #[test]
+    fn a_claimed_record_cannot_be_claimed_again_until_let_go() {
+        let store = temp_store(5);
+        store.save("sending-1", &1).unwrap();
+        store.save("view-0", &2).unwrap();
+        assert_eq!(store.names("sending-"), ["sending-1"]);
+        let claim = store.claim("sending-1").unwrap();
+        assert!(store.claim("sending-1").is_none());
+        drop(claim);
+        assert!(store.claim("sending-1").is_some());
+        store.remove("sending-1");
+        assert!(store.names("sending-").is_empty());
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn a_key_is_only_made_when_there_is_none() {
+        use keyring::Error;
+        let failed = || Box::new(std::io::Error::other("denied"));
+        assert!(key_in(Err(Error::PlatformFailure(failed()))).is_err());
+        assert!(key_in(Err(Error::NoStorageAccess(failed()))).is_err());
+        assert_eq!(key_in(Err(Error::NoEntry)).unwrap(), None);
+        assert_eq!(key_in(Ok("not a key".into())).unwrap(), None);
+        let saved = STANDARD.encode([4; 32]);
+        assert_eq!(key_in(Ok(saved)).unwrap(), Some([4; 32]));
+    }
+
+    #[test]
+    fn updates_at_the_same_time_all_land() {
+        let store = temp_store(6);
+        std::thread::scope(|scope| {
+            for n in 0..8 {
+                let store = &store;
+                scope.spawn(move || store.update::<Vec<u32>>("list", |list| list.push(n)));
+            }
+        });
+        assert_eq!(store.load::<Vec<u32>>("list").unwrap().len(), 8);
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn saves_at_the_same_time_all_work_and_the_newest_stays() {
+        let store = temp_store(8);
+        let (older, newer) = (store.snapshot(), store.snapshot());
+        store.save_newest("view-0", &"newer", newer).unwrap();
+        store.save_newest("view-0", &"older", older).unwrap();
+        assert_eq!(store.load::<String>("view-0").as_deref(), Some("newer"));
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let store = &store;
+                scope.spawn(move || store.save("meta", &vec![n; 20_000]).unwrap());
+            }
+        });
+        assert_eq!(store.load::<Vec<u32>>("meta").unwrap().len(), 20_000);
+        std::fs::remove_dir_all(&store.dir).unwrap();
     }
 
     fn held_store() -> (Arc<Store>, mpsc::Sender<()>) {
@@ -951,59 +1147,63 @@ mod tests {
     }
 
     #[test]
-    fn a_claimed_record_cannot_be_claimed_again_until_let_go() {
-        let store = temp_store(5);
-        store.save("sending-1", &1).unwrap();
-        store.save("view-0", &2).unwrap();
-        assert_eq!(store.names("sending-"), ["sending-1"]);
-        let claim = store.claim("sending-1").unwrap();
-        assert!(store.claim("sending-1").is_none());
+    fn a_removal_waits_for_a_write_landing_so_none_lands_after_it() {
+        let store = temp_store(9);
+        let (inside, landing) = mpsc::channel();
+        std::thread::scope(|scope| {
+            let writer = scope.spawn(|| {
+                store.save_if("sending-1", &"held", || {
+                    inside.send(()).unwrap();
+                    std::thread::sleep(Duration::from_millis(100));
+                    true
+                })
+            });
+            landing.recv().unwrap();
+            store.remove("sending-1");
+            assert!(writer.join().unwrap().unwrap());
+        });
+        assert_eq!(store.load::<String>("sending-1"), None);
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn writes_handed_to_the_writer_land_in_order_and_read_back() {
+        let (store, release) = held_store();
+        drop(release);
+        for n in 0..50 {
+            store.save_soon("outbox", vec![n; 1000]);
+        }
+        let length = store.update_soon("outbox", |list: &mut Vec<u32>| {
+            list.push(7);
+            list.len()
+        });
+        assert_eq!(store.load::<Vec<u32>>("outbox").unwrap()[..2], [49, 49]);
+        assert_eq!(futures::executor::block_on(length).unwrap().unwrap(), 1001);
+        assert!(flush_store(&store, Instant::now() + Duration::from_secs(5)));
+        assert!(!store.writer.busy());
+        std::fs::remove_dir_all(&store.dir).unwrap();
+    }
+
+    #[test]
+    fn clearing_the_mail_keeps_the_users_own_work() {
+        let store = Arc::new(temp_store(11));
+        for name in [
+            "view-0",
+            "rows",
+            "outbox",
+            "scheduled",
+            "snoozed",
+            "sending-ab",
+        ] {
+            store.save(name, &name).unwrap();
+        }
+        let claim = store.claim("sending-ab").unwrap();
+        futures::executor::block_on(store.clear_mail_soon()).unwrap();
+        let mut left = store.names("");
+        left.sort();
+        assert_eq!(left, ["outbox", "scheduled", "sending-ab", "snoozed"]);
+        assert!(store.claim("sending-ab").is_none(), "its claim is kept too");
         drop(claim);
-        assert!(store.claim("sending-1").is_some());
-        store.remove("sending-1");
-        assert!(store.names("sending-").is_empty());
-        std::fs::remove_dir_all(&store.dir).unwrap();
-    }
-
-    #[test]
-    fn a_key_is_only_made_when_there_is_none() {
-        use keyring::Error;
-        let failed = || Box::new(std::io::Error::other("denied"));
-        assert!(key_in(Err(Error::PlatformFailure(failed()))).is_err());
-        assert!(key_in(Err(Error::NoStorageAccess(failed()))).is_err());
-        assert_eq!(key_in(Err(Error::NoEntry)).unwrap(), None);
-        assert_eq!(key_in(Ok("not a key".into())).unwrap(), None);
-        let saved = STANDARD.encode([4; 32]);
-        assert_eq!(key_in(Ok(saved)).unwrap(), Some([4; 32]));
-    }
-
-    #[test]
-    fn updates_at_the_same_time_all_land() {
-        let store = temp_store(6);
-        std::thread::scope(|scope| {
-            for n in 0..8 {
-                let store = &store;
-                scope.spawn(move || store.update::<Vec<u32>>("list", |list| list.push(n)));
-            }
-        });
-        assert_eq!(store.load::<Vec<u32>>("list").unwrap().len(), 8);
-        std::fs::remove_dir_all(&store.dir).unwrap();
-    }
-
-    #[test]
-    fn saves_at_the_same_time_all_work_and_the_newest_stays() {
-        let store = temp_store(8);
-        let (older, newer) = (store.snapshot(), store.snapshot());
-        store.save_newest("view-0", &"newer", newer).unwrap();
-        store.save_newest("view-0", &"older", older).unwrap();
-        assert_eq!(store.load::<String>("view-0").as_deref(), Some("newer"));
-        std::thread::scope(|scope| {
-            for n in 0..16 {
-                let store = &store;
-                scope.spawn(move || store.save("meta", &vec![n; 20_000]).unwrap());
-            }
-        });
-        assert_eq!(store.load::<Vec<u32>>("meta").unwrap().len(), 20_000);
         std::fs::remove_dir_all(&store.dir).unwrap();
     }
 

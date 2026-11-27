@@ -13,11 +13,11 @@ test-support = []
 
 [dependencies]
 anyhow = "1.0.105"
-base64 = "0.22"
-chacha20poly1305 = "0.10"
+base64 = "0.23"
+chacha20poly1305 = "0.11"
 chrono = "0.4.45"
 futures = "0.3"
-getrandom = "0.2"
+getrandom = "0.4"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 # IMAP for accounts that are not Gmail. Without its own TLS: `tls.rs` gives it rustls.
 imap = { version = "=3.0.0-alpha.15", default-features = false }

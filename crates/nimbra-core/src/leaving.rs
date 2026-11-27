@@ -141,6 +141,13 @@ impl Steps {
         settled
     }
 
+    /// Whether a change to that thread is still on its way.
+    pub fn pending(&self, account: &str, id: &str) -> bool {
+        self.0
+            .iter()
+            .any(|step| step.account == account && step.id == id)
+    }
+
     pub fn forget(&mut self, account: &str) {
         self.0.retain(|step| step.account != account);
     }
@@ -186,6 +193,7 @@ impl Leaving {
             && self.changes.is_empty()
             && !self.saves.any()
             && !self.writes.any()
+            && !crate::store::writing()
     }
 
     /// Returns at the deadline at the latest, even if the keychain never answers.
@@ -208,6 +216,8 @@ impl Leaving {
             saves,
             writes,
         } = self;
+        // The saves handed to the stores' writers first: the queues below are read back.
+        crate::store::flush(deadline);
         // On disk before anything is waited for: being killed while waiting loses nothing.
         for item in &unfinished {
             item.job.keep();
@@ -241,6 +251,7 @@ impl Leaving {
         for queue in &queues {
             queue.save();
         }
+        crate::store::flush(deadline);
     }
 }
 

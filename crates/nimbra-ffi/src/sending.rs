@@ -288,6 +288,7 @@ impl Engine {
             at_ms,
             subject: outgoing.subject.clone(),
             account: None,
+            out: false,
         };
         scheduled::add(&open.store, item.clone())?;
         Ok((&item).into())
@@ -322,7 +323,7 @@ impl Engine {
             let Ok(theirs) = self.connect(&owner) else {
                 continue; // not connected: later
             };
-            if scheduled::send(&open.store, &*theirs.client, &item.draft_id).is_some() {
+            if scheduled::send(&open.store, &*theirs.client, &item.draft_id, true).is_some() {
                 sent.push(item.draft_id);
             }
         }

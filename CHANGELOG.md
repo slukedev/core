@@ -10,6 +10,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `mail::SignedOut::account` is now an `Option<String>`: `None` for a sign-in that is no account's yet, made with `SignedOut::unclaimed()`; `SignedOut::of(id)` names an account (the first account's id is `""`). `SignedOut::ended` says whether an error ended the shown account's sign-in, another's, or none.
 - `imap_mail::Client::new` takes the account id as an `Option<String>` (`None` while adding an account).
 - `gmail::SignIn::start` and `gmail::Authorization::start` take the scopes to ask for (`gmail::scopes(granted, more)`) instead of `full: bool`; `gmail::BASE_SCOPES`, `gmail::MAIL_FULL` and `gmail::scopes` are public.
+- `OutgoingFile::bytes` is an `Arc<[u8]>` (shared by the composer, its autosaves and a message being sent); `scheduled::send` takes `can_tell`, and `scheduled::Scheduled` has a new field, `out`.
+- chacha20poly1305 0.11, getrandom 0.4 and base64 0.23; the store's format on disk is unchanged.
 
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
@@ -18,6 +20,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `net`: the one HTTPS agent (`net::agent`, `net::shared`, `net::post`) with the system's certificate checks, no proxy from the environment, no cookies, capped and stall-timed reads (`net::read_capped`), and `net::never_left` for failures that certainly sent nothing. `fetch::get`: downloads from a host that mail named, to public addresses only, every redirect checked again, with `fetch::Refused` for a server's error status. With `test-support`, `http_fake`, a local HTTP server for tests.
 - `gmail::Client::granted` and `gmail::revoke`.
 - `mail::Replaced`, `mail::newest_sign_in` and `mail::still_newest`: a browser sign-in stops waiting once a newer one starts.
+- `store::is_own` (records that hold the user's own work), `store::wipe_mail` (clears the mail kept for an account and keeps its own work), `Store::save_if`, `Store::clear_mail_soon`, `store::flush` and `store::writing`; `sending::NotRecorded`; `leaving::Steps::pending`.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
@@ -31,6 +34,9 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - Brand logos are fetched through `fetch`: never from an address on this device or its network, not even through a redirect.
 - An error that ends no account's sign-in (a sign-in being added) no longer counts as the first account's, whose id is `""`; the Swift API now passes `SignedOut(accountId: "")` for that account instead of `nil`.
 - IMAP: a NO from a busy or unavailable server (RFC 5530) is no longer a sign-out.
+- A message is sent only once the disk records it as out: a crash during the request no longer sends it again at the next launch, and one that cannot be recorded is not sent (`NotRecorded`). A scheduled message that may have reached the server (`Unsure`) is never sent again.
+- Writes of the same record are ordered across every store of the folder and a write of an older copy never lands over a newer one; records of the user's own work are flushed to the disk with their folder; clearing the mail kept here keeps unsent, scheduled, snoozed and blocked records.
+- Long headers are folded at 76 characters (never past 998), file names are written as RFC 2231 parameters, and over-long references are left out.
 
 ## [0.1.3] - 2026-11-27
 

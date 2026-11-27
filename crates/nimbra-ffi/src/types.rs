@@ -985,7 +985,7 @@ impl From<&OutgoingMessage> for mail::Outgoing {
                 .map(|file| mail::OutgoingFile {
                     name: mail::safe_file_name(&file.name),
                     mime: file.mime.clone(),
-                    bytes: file.bytes.clone(),
+                    bytes: file.bytes.as_slice().into(),
                 })
                 .collect(),
             kept: message.kept.iter().map(mail::Attachment::from).collect(),
@@ -1012,7 +1012,7 @@ impl From<&mail::Outgoing> for OutgoingMessage {
                 .map(|file| OutgoingFile {
                     name: file.name.clone(),
                     mime: file.mime.clone(),
-                    bytes: file.bytes.clone(),
+                    bytes: file.bytes.to_vec(),
                 })
                 .collect(),
             kept: message.kept.iter().map(AttachmentInfo::from).collect(),

@@ -9,6 +9,7 @@ use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
 
+use crate::contain::locked;
 use crate::mail;
 use crate::store::Store;
 
@@ -40,46 +41,37 @@ pub enum Stage {
     Over,
 }
 
-#[derive(Serialize, Deserialize)]
+/// A message is not sent while what is on disk says it has not left, as a crash during
+/// the request would have it sent again at the next launch.
+#[derive(Debug)]
+pub struct NotRecorded;
+
+impl std::fmt::Display for NotRecorded {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Nimbra could not save it on this Mac first.")
+    }
+}
+
+impl std::error::Error for NotRecorded {}
+
+#[derive(Clone, Serialize, Deserialize)]
 struct Record {
     stage: Stage,
     mail: QueuedMail,
 }
 
-/// A `Record` as it is written, from what a job holds.
-#[derive(Serialize)]
-struct Written<'a> {
-    stage: Stage,
-    mail: WrittenMail<'a>,
-}
-
-#[derive(Serialize)]
-struct WrittenMail<'a> {
-    draft_id: &'a Option<String>,
-    outgoing: &'a mail::Outgoing,
-}
-
 struct State {
-    stage: Stage,
-    draft_id: Option<String>,
-    /// Shared with a write under way, so that taking a copy to write is no work.
-    outgoing: Arc<mail::Outgoing>,
+    record: Record,
     store: Option<Arc<Store>>,
     /// Held for as long as this copy of Nimbra looks after the message, so that another
     /// does not send it as left behind. The system lets go of it however the app ends.
     claim: Option<std::fs::File>,
-}
-
-impl State {
-    fn new(stage: Stage, mail: QueuedMail, store: Option<Arc<Store>>) -> Self {
-        State {
-            stage,
-            draft_id: mail.draft_id,
-            outgoing: Arc::new(mail.outgoing),
-            store,
-            claim: None,
-        }
-    }
+    /// Counts the changes to be written: a write of an older one never lands.
+    version: u64,
+    /// A write may have landed, so the disk may say it has not left.
+    on_disk: bool,
+    /// From a request going out until its answer is written down.
+    out: bool,
 }
 
 pub struct Job {
@@ -88,14 +80,10 @@ pub struct Job {
     pub composer: Option<u64>,
     client: Arc<mail::Client>,
     name: String,
-    /// It is on disk.
+    /// The last write landed. Outside the lock, which is only ever held for a moment.
     kept: AtomicBool,
-    /// Held only for moments, never while writing or asking the keychain: the main thread
-    /// takes it (Undo, the subject for a notice).
     state: Mutex<State>,
     changed: Condvar,
-    /// One write at a time, in order, outside `state`.
-    writing: Mutex<()>,
 }
 
 impl Job {
@@ -107,16 +95,48 @@ impl Job {
         store: Option<Arc<Store>>,
         mail: QueuedMail,
     ) -> anyhow::Result<Arc<Self>> {
-        Ok(Arc::new(Self {
+        let name = format!("{RECORD}{}", mail::random_hex(8)?);
+        let record = Record {
+            stage: Stage::Held,
+            mail,
+        };
+        Ok(Arc::new(Self::with(
             account,
-            composer: Some(composer),
+            Some(composer),
             client,
-            name: format!("{RECORD}{}", mail::random_hex(8)?),
-            kept: AtomicBool::new(false),
-            state: Mutex::new(State::new(Stage::Held, mail, store)),
+            name,
+            record,
+            store,
+            None,
+        )))
+    }
+
+    fn with(
+        account: String,
+        composer: Option<u64>,
+        client: Arc<mail::Client>,
+        name: String,
+        record: Record,
+        store: Option<Arc<Store>>,
+        claim: Option<std::fs::File>,
+    ) -> Self {
+        let found = claim.is_some();
+        Self {
+            account,
+            composer,
+            client,
+            name,
+            kept: AtomicBool::new(found),
+            state: Mutex::new(State {
+                record,
+                store,
+                claim,
+                version: 0,
+                on_disk: found,
+                out: false,
+            }),
             changed: Condvar::new(),
-            writing: Mutex::new(()),
-        }))
+        }
     }
 
     /// One that was still open at quit: `stage` is `Writing`, `Unscheduled` or `Discarded`.
@@ -129,7 +149,7 @@ impl Job {
         stage: Stage,
     ) -> anyhow::Result<Arc<Self>> {
         let job = Job::new(account, composer, client, store, mail)?;
-        job.state().stage = stage;
+        job.locked().record.stage = stage;
         Ok(job)
     }
 
@@ -164,38 +184,39 @@ impl Job {
             let Some(record) = store.load::<Record>(&name) else {
                 continue;
             };
-            let mut state = State::new(record.stage, record.mail, Some(store.clone()));
-            state.claim = Some(claim);
-            found.push(Arc::new(Self {
-                account: account.to_string(),
-                composer: None,
-                client: client.clone(),
+            found.push(Arc::new(Self::with(
+                account.to_string(),
+                None,
+                client.clone(),
                 name,
-                kept: AtomicBool::new(true),
-                state: Mutex::new(state),
-                changed: Condvar::new(),
-                writing: Mutex::new(()),
-            }));
+                record,
+                Some(store.clone()),
+                Some(claim),
+            )));
         }
         found
     }
 
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+    fn locked(&self) -> MutexGuard<'_, State> {
+        locked(&self.state)
     }
 
     pub fn stage(&self) -> Stage {
-        self.state().stage
+        self.locked().record.stage
     }
 
     pub fn subject(&self) -> String {
-        self.state().outgoing.subject.clone()
+        self.locked().record.mail.outgoing.subject.clone()
+    }
+
+    fn current_mail(&self) -> QueuedMail {
+        self.locked().record.mail.clone()
     }
 
     /// Its draft (when saved) and the message, as it is now.
     pub fn mail(&self) -> (Option<String>, Arc<mail::Outgoing>) {
-        let state = self.state();
-        (state.draft_id.clone(), state.outgoing.clone())
+        let mail = self.current_mail();
+        (mail.draft_id, Arc::new(mail.outgoing))
     }
 
     /// Writes it down; whether that worked. Blocking.
@@ -208,7 +229,7 @@ impl Job {
         if Store::unreadable(&self.account)
             && let Ok(store) = Store::open(&self.account)
         {
-            self.state().store.get_or_insert(Arc::new(store));
+            self.locked().store.get_or_insert(Arc::new(store));
         }
         self.keep()
     }
@@ -218,105 +239,136 @@ impl Job {
         self.kept.load(Ordering::Relaxed)
     }
 
+    /// Writes down what it is now, with the lock held only to copy it: the main thread
+    /// takes the lock too, and a record with attachments takes a while to write.
     fn write(&self) -> bool {
-        let _writing = self.writing.lock().unwrap_or_else(PoisonError::into_inner);
-        let store = self.state().store.clone();
-        let store = match store {
-            Some(store) => store,
-            None => match Store::open_quietly(&self.account) {
-                Ok(store) => self.state().store.get_or_insert(Arc::new(store)).clone(),
-                Err(_) => return false,
-            },
-        };
-        let (stage, draft_id, outgoing) = {
-            let mut state = self.state();
-            if state.stage == Stage::Over {
+        let (record, store, claimed, version) = {
+            let mut state = self.locked();
+            if state.record.stage == Stage::Over {
                 return false;
             }
-            if state.claim.is_none() {
-                state.claim = store.claim(&self.name);
-            }
-            (state.stage, state.draft_id.clone(), state.outgoing.clone())
+            state.version += 1;
+            let snapshot = state.record.clone();
+            (
+                snapshot,
+                state.store.clone(),
+                state.claim.is_some(),
+                state.version,
+            )
         };
-        let written = Written {
-            stage,
-            mail: WrittenMail {
-                draft_id: &draft_id,
-                outgoing: &outgoing,
-            },
-        };
-        let saved = store.save(&self.name, &written).is_ok();
-        // Taken back while it was written: what was just written goes too. Here or in
-        // `forget`, whichever is last, as both look under the lock.
-        let state = self.state();
-        if state.stage == Stage::Over {
-            store.remove(&self.name);
+        let Some(store) = store.or_else(|| self.open_store()) else {
+            self.kept.store(false, Ordering::Relaxed);
             return false;
+        };
+        if !claimed && let Some(claim) = store.claim(&self.name) {
+            self.locked().claim.get_or_insert(claim);
         }
-        self.kept.store(saved, Ordering::Relaxed);
-        if !saved {
-            eprintln!("nimbra: could not save the message being sent");
+        let landed = store.save_if(&self.name, &record, || {
+            let mut state = self.locked();
+            let current = state.version == version && state.record.stage != Stage::Over;
+            state.on_disk |= current;
+            current
+        });
+        match landed {
+            Ok(true) => {
+                self.kept.store(true, Ordering::Relaxed);
+                true
+            }
+            // A newer write, or `forget`, came after it.
+            Ok(false) => false,
+            Err(error) => {
+                eprintln!("nimbra: could not save the message being sent: {error:#}");
+                self.kept.store(false, Ordering::Relaxed);
+                false
+            }
         }
-        saved
+    }
+
+    fn open_store(&self) -> Option<Arc<Store>> {
+        let store = Arc::new(Store::open_quietly(&self.account).ok()?);
+        Some(self.locked().store.get_or_insert(store).clone())
     }
 
     /// Taken back or handed on: nothing is left of it on disk. This does not wait for a
-    /// write under way (that removes what it wrote itself), nor for a background thread,
-    /// as quitting straight after Undo must not send it.
+    /// background thread, as quitting straight after Undo must not send it, nor for a write
+    /// of it under way, which then never lands.
     pub fn forget(&self) {
         let store = {
-            let mut state = self.state();
-            state.stage = Stage::Over;
+            let mut state = self.locked();
+            state.record.stage = Stage::Over;
+            state.version += 1;
+            state.out = false;
             state.store.clone()
         };
         if let Some(store) = store {
             store.remove(&self.name);
         }
+        self.kept.store(false, Ordering::Relaxed);
         self.changed.notify_all();
     }
 
     /// The draft saved since Send, which sending then uses up.
     pub fn set_draft(&self, draft_id: Option<String>) {
         if draft_id.is_some() {
-            self.state().draft_id = draft_id;
+            self.locked().record.mail.draft_id = draft_id;
         }
     }
 
-    /// Sends it, once however often it is called: `None` if it was not waiting. Blocking.
+    /// Sends it, once however often it is called: `None` if it was not waiting. Only once
+    /// the disk says it is out, wherever the disk had it as waiting. Blocking.
     pub fn send(&self) -> Option<anyhow::Result<()>> {
-        {
-            let mut state = self.state();
-            if state.stage != Stage::Held {
+        let mail = {
+            let mut state = self.locked();
+            if state.record.stage != Stage::Held {
                 return None;
             }
-            state.stage = Stage::Out;
-        }
-        // On disk as possibly sent before the request leaves.
-        self.write();
-        let (draft_id, outgoing) = self.mail();
-        let result = match &draft_id {
-            Some(id) => self.client.send_draft(id, &outgoing),
-            None => self.client.send_message(&outgoing),
+            state.record.stage = Stage::Out;
+            state.out = true;
+            state.record.mail.clone()
         };
-        let mut state = self.state();
-        if state.stage == Stage::Out {
-            state.stage = match &result {
-                Ok(()) => Stage::Over,
-                Err(error) if error.is::<mail::MayHaveArrived>() => Stage::Unsure,
-                Err(error) if error.is::<mail::Offline>() => Stage::Held,
-                Err(_) => Stage::Refused,
-            };
-            if state.stage == Stage::Over {
-                if let Some(store) = &state.store {
-                    store.remove(&self.name);
+        if !self.write() {
+            let mut state = self.locked();
+            match state.record.stage {
+                Stage::Out if state.on_disk => {
+                    state.record.stage = Stage::Held;
+                    state.out = false;
+                    drop(state);
+                    self.changed.notify_all();
+                    return Some(Err(NotRecorded.into()));
                 }
-            } else {
-                drop(state);
-                self.write();
-                state = self.state();
+                // Nowhere to keep it: sent all the same, as before it could be kept.
+                Stage::Out => {}
+                _ => return None,
             }
         }
-        drop(state);
+        if self.stage() != Stage::Out {
+            return None; // taken back meanwhile
+        }
+        let result = match &mail.draft_id {
+            Some(id) => self.client.send_draft(id, &mail.outgoing),
+            None => self.client.send_message(&mail.outgoing),
+        };
+        let (stage, store) = {
+            let mut state = self.locked();
+            if state.record.stage == Stage::Out {
+                state.record.stage = match &result {
+                    Ok(()) => Stage::Over,
+                    Err(error) if error.is::<mail::MayHaveArrived>() => Stage::Unsure,
+                    Err(error) if error.is::<mail::Offline>() => Stage::Held,
+                    Err(_) => Stage::Refused,
+                };
+            }
+            (state.record.stage, state.store.clone())
+        };
+        if stage == Stage::Over {
+            if let Some(store) = store {
+                store.remove(&self.name);
+            }
+            self.kept.store(false, Ordering::Relaxed);
+        } else {
+            self.write();
+        }
+        self.locked().out = false;
         self.changed.notify_all();
         Some(result)
     }
@@ -328,10 +380,10 @@ impl Job {
 
     /// The same, for who needs the draft's id.
     pub fn saved_as_draft(&self) -> Option<String> {
-        let (draft_id, outgoing) = self.mail();
+        let mail = self.current_mail();
         let id = self
             .client
-            .keep_as_draft(draft_id.as_deref(), &outgoing)
+            .keep_as_draft(mail.draft_id.as_deref(), &mail.outgoing)
             .ok()?;
         self.forget();
         Some(id)
@@ -340,7 +392,7 @@ impl Job {
     /// Deletes what was saved of a discarded message. Until that works it stays on disk.
     /// Blocking.
     pub fn discard(&self) -> bool {
-        let deleted = match self.mail().0 {
+        let deleted = match self.current_mail().draft_id {
             None => true,
             Some(id) => match self.client.delete_draft(&id) {
                 Ok(()) => true,
@@ -353,11 +405,11 @@ impl Job {
         deleted
     }
 
+    /// Until the answer to its request is written down.
     fn wait(&self) {
-        let state = self.state();
         drop(
             self.changed
-                .wait_while(state, |state| state.stage == Stage::Out)
+                .wait_while(self.locked(), |state| state.out)
                 .unwrap_or_else(PoisonError::into_inner),
         );
     }
@@ -386,10 +438,293 @@ pub fn finish(jobs: &[Arc<Job>], deadline: Instant) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+pub(crate) mod tests {
+    use std::sync::atomic::AtomicUsize;
 
-    fn client() -> Arc<mail::Client> {
+    use super::*;
+    use crate::mail::{Change, Changes, Draft, Label, Message, Outgoing, Provider, Summary, View};
+
+    type Answer = Box<dyn Fn() -> anyhow::Result<()> + Send + Sync>;
+
+    /// A connection that only sends: it counts the requests and answers with `answer`.
+    pub(crate) struct Fake {
+        pub(crate) requests: AtomicUsize,
+        answer: Answer,
+    }
+
+    impl Fake {
+        pub(crate) fn new(
+            answer: impl Fn() -> anyhow::Result<()> + Send + Sync + 'static,
+        ) -> Arc<Self> {
+            Arc::new(Self {
+                requests: AtomicUsize::new(0),
+                answer: Box::new(answer),
+            })
+        }
+
+        pub(crate) fn requests(&self) -> usize {
+            self.requests.load(Ordering::SeqCst)
+        }
+
+        fn sent(&self) -> anyhow::Result<()> {
+            self.requests.fetch_add(1, Ordering::SeqCst);
+            (self.answer)()
+        }
+    }
+
+    impl Provider for Fake {
+        fn send_draft(&self, _: &str, _: &Outgoing) -> anyhow::Result<()> {
+            self.sent()
+        }
+        fn send_message(&self, _: &Outgoing) -> anyhow::Result<()> {
+            self.sent()
+        }
+        fn send_saved_draft(&self, _: &str) -> anyhow::Result<()> {
+            self.sent()
+        }
+        fn profile(&self) -> anyhow::Result<(String, String)> {
+            unreachable!()
+        }
+        fn writes(&self) -> u64 {
+            unreachable!()
+        }
+        fn forget_rows(&self) {}
+        fn keep_rows_in(&self, _: &Arc<Store>) {}
+        fn history(&self, _: &str) -> anyhow::Result<Changes> {
+            unreachable!()
+        }
+        fn threads_page(
+            &self,
+            _: View,
+            _: Option<&str>,
+            _: usize,
+            _: Option<&str>,
+        ) -> anyhow::Result<(Vec<Summary>, Option<String>)> {
+            unreachable!()
+        }
+        fn page_after(&self, _: View, _: Option<&str>, _: usize) -> anyhow::Result<Option<String>> {
+            unreachable!()
+        }
+        fn summary(&self, _: &str, _: bool) -> anyhow::Result<Summary> {
+            unreachable!()
+        }
+        fn thread(&self, _: &str) -> anyhow::Result<Vec<Message>> {
+            unreachable!()
+        }
+        fn download(&self, _: &str, _: &str) -> anyhow::Result<Vec<u8>> {
+            unreachable!()
+        }
+        fn change(&self, _: &str, _: Change) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn draft_for_thread(&self, _: &str) -> anyhow::Result<Draft> {
+            unreachable!()
+        }
+        fn save_draft(&self, _: Option<&str>, _: &Outgoing) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        fn keep_as_draft(&self, _: Option<&str>, _: &Outgoing) -> anyhow::Result<String> {
+            unreachable!()
+        }
+        fn delete_draft(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn delete_thread(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn labels(&self) -> anyhow::Result<Vec<Label>> {
+            unreachable!()
+        }
+        fn create_label(&self, _: &str) -> anyhow::Result<Label> {
+            unreachable!()
+        }
+        fn rename_label(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn delete_label(&self, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn add_label(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn remove_label(&self, _: &str, _: &str) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn relabel(&self, _: &str, _: &[&str], _: &[&str]) -> anyhow::Result<()> {
+            unreachable!()
+        }
+        fn counts(&self, _: &[String]) -> std::collections::HashMap<String, (u32, u32)> {
+            unreachable!()
+        }
+    }
+
+    fn message() -> QueuedMail {
+        QueuedMail {
+            draft_id: None,
+            outgoing: Outgoing {
+                to: "ana@example.com".into(),
+                subject: "Quarterly".into(),
+                files: vec![mail::OutgoingFile {
+                    name: "a.txt".into(),
+                    mime: "text/plain".into(),
+                    bytes: b"hi".as_slice().into(),
+                }],
+                ..Default::default()
+            },
+        }
+    }
+
+    fn stage_on_disk(store: &Store) -> Option<Stage> {
+        let name = store.names(RECORD).pop()?;
+        store.load::<Record>(&name).map(|record| record.stage)
+    }
+
+    #[test]
+    fn the_disk_says_out_before_the_request_leaves() {
+        let store = Arc::new(Store::temp());
+        let seen = Arc::new(Mutex::new(None));
+        let client = Fake::new({
+            let (store, seen) = (store.clone(), seen.clone());
+            move || {
+                *seen.lock().unwrap() = stage_on_disk(&store);
+                Ok(())
+            }
+        });
+        let job = Job::new(
+            String::new(),
+            1,
+            client.clone(),
+            Some(store.clone()),
+            message(),
+        )
+        .unwrap();
+        assert!(job.keep());
+        assert_eq!(stage_on_disk(&store), Some(Stage::Held));
+        assert!(job.send().unwrap().is_ok());
+        assert_eq!(*seen.lock().unwrap(), Some(Stage::Out));
+        assert_eq!(stage_on_disk(&store), None, "sent: nothing is left of it");
+        std::fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn a_message_out_when_the_app_ended_is_never_sent_again() {
+        let store = Arc::new(Store::temp());
+        let before = Fake::new(|| Ok(()));
+        let job = Job::new(String::new(), 1, before, Some(store.clone()), message()).unwrap();
+        assert!(job.keep());
+        // The app ends during the request: the record is left as it was when it went out.
+        let record = store.load::<Record>(&job.name).unwrap();
+        store
+            .save(
+                &job.name,
+                &Record {
+                    stage: Stage::Out,
+                    ..record
+                },
+            )
+            .unwrap();
+        drop(job);
+
+        let client = Fake::new(|| Ok(()));
+        let client_dyn: Arc<mail::Client> = client.clone();
+        let found = Job::left_behind("", &client_dyn, &store);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].stage(), Stage::Out);
+        assert!(found[0].send().is_none());
+        assert_eq!(client.requests(), 0);
+        std::fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn a_kept_message_is_not_sent_when_out_cannot_be_written() {
+        let store = Arc::new(Store::temp());
+        let client = Fake::new(|| Ok(()));
+        let job = Job::new(
+            String::new(),
+            1,
+            client.clone(),
+            Some(store.clone()),
+            message(),
+        )
+        .unwrap();
+        assert!(job.keep());
+        // The disk goes away (full, or failing) between Send and the request.
+        std::fs::remove_dir_all(store.dir()).unwrap();
+        let refused = job.send().unwrap().unwrap_err();
+        assert!(refused.is::<NotRecorded>());
+        assert_eq!(client.requests(), 0);
+        assert_eq!(
+            job.stage(),
+            Stage::Held,
+            "can be sent once the disk takes it"
+        );
+    }
+
+    #[test]
+    fn one_that_cannot_be_kept_anywhere_is_still_sent() {
+        let store = Arc::new(Store::temp());
+        let client = Fake::new(|| Ok(()));
+        let job = Job::new(
+            String::new(),
+            1,
+            client.clone(),
+            Some(store.clone()),
+            message(),
+        )
+        .unwrap();
+        std::fs::remove_dir_all(store.dir()).unwrap();
+        assert!(job.send().unwrap().is_ok());
+        assert_eq!(client.requests(), 1);
+    }
+
+    #[test]
+    fn a_message_taken_back_is_never_written_again() {
+        let store = Arc::new(Store::temp());
+        let client = Fake::new(|| Ok(()));
+        let job = Job::new(
+            String::new(),
+            1,
+            client.clone(),
+            Some(store.clone()),
+            message(),
+        )
+        .unwrap();
+        assert!(job.keep());
+        job.forget();
+        assert!(store.names(RECORD).is_empty());
+        assert!(!job.keep());
+        assert!(job.send().is_none());
+        assert!(store.names(RECORD).is_empty());
+        assert_eq!(client.requests(), 0);
+        std::fs::remove_dir_all(store.dir()).unwrap();
+    }
+
+    #[test]
+    fn records_written_before_attachments_were_base64_still_load() {
+        let store = Arc::new(Store::temp());
+        let legacy = serde_json::json!({
+            "stage": "Held",
+            "mail": {
+                "draft_id": null,
+                "outgoing": {
+                    "to": "ana@example.com", "cc": "", "bcc": "", "subject": "Old",
+                    "body": "", "html": null, "kept": [], "reply": null,
+                    "files": [{ "name": "a.txt", "mime": "text/plain", "bytes": [104, 105] }]
+                }
+            }
+        });
+        store.save("sending-0123456789abcdef", &legacy).unwrap();
+        let client: Arc<mail::Client> = Fake::new(|| Ok(()));
+        let found = Job::left_behind("", &client, &store);
+        let files = found[0].current_mail().outgoing.files;
+        assert_eq!(&*files[0].bytes, b"hi");
+
+        assert!(found[0].keep());
+        let rewritten: serde_json::Value = store.load("sending-0123456789abcdef").unwrap();
+        assert_eq!(rewritten["mail"]["outgoing"]["files"][0]["bytes"], "aGk=");
+        std::fs::remove_dir_all(store.dir()).unwrap();
+    }
+    fn imap_client() -> Arc<mail::Client> {
         let server =
             |port| crate::servers::Server::new("localhost", port, crate::servers::Security::Tls);
         Arc::new(crate::imap_mail::Client::new(
@@ -404,7 +739,7 @@ mod tests {
         ))
     }
 
-    fn with_file(bytes: Vec<u8>) -> QueuedMail {
+    fn with_file(bytes: &[u8]) -> QueuedMail {
         QueuedMail {
             draft_id: None,
             outgoing: mail::Outgoing {
@@ -412,7 +747,7 @@ mod tests {
                 files: vec![mail::OutgoingFile {
                     name: "a.bin".into(),
                     mime: "application/octet-stream".into(),
-                    bytes,
+                    bytes: bytes.into(),
                 }],
                 ..mail::Outgoing::default()
             },
@@ -425,9 +760,9 @@ mod tests {
         let job = Job::new(
             String::new(),
             1,
-            client(),
+            imap_client(),
             Some(store.clone()),
-            with_file(vec![1; 64]),
+            with_file(&[1; 64]),
         )
         .unwrap();
         // Its record is busy on the writer, so a write of it waits.
@@ -436,9 +771,6 @@ mod tests {
             let job = job.clone();
             move || job.keep()
         });
-        while job.writing.try_lock().is_ok() {
-            std::thread::yield_now();
-        }
         job.forget();
         assert_eq!(job.stage(), Stage::Over);
         release.send(()).unwrap();
@@ -454,9 +786,9 @@ mod tests {
         let job = Job::new(
             String::new(),
             1,
-            client(),
+            imap_client(),
             Some(store.clone()),
-            with_file(bytes.clone()),
+            with_file(&bytes),
         )
         .unwrap();
         assert!(job.keep() && job.kept());
@@ -468,9 +800,9 @@ mod tests {
             written.len() < bytes.len() * 3 / 2,
             "base64, not a list of numbers"
         );
-        drop(job.state().claim.take());
-        let found = Job::left_behind("", &client(), &store);
-        assert_eq!(found[0].mail().1.files[0].bytes, bytes);
+        drop(job.locked().claim.take());
+        let found = Job::left_behind("", &imap_client(), &store);
+        assert_eq!(*found[0].current_mail().outgoing.files[0].bytes, *bytes);
         assert_eq!(found[0].stage(), Stage::Held);
     }
 
@@ -490,10 +822,10 @@ mod tests {
             }
         });
         store.save("sending-0123456789abcdef", &old).unwrap();
-        let found = Job::left_behind("", &client(), &store);
-        let (draft, outgoing) = found[0].mail();
-        assert_eq!(draft.as_deref(), Some("r123"));
-        assert_eq!(outgoing.files[0].bytes, [104, 105, 0, 255]);
+        let found = Job::left_behind("", &imap_client(), &store);
+        let mail = found[0].current_mail();
+        assert_eq!(mail.draft_id.as_deref(), Some("r123"));
+        assert_eq!(*mail.outgoing.files[0].bytes, [104, 105, 0, 255]);
         assert_eq!(found[0].subject(), "Old");
     }
 }
