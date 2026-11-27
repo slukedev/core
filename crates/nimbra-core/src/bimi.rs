@@ -14,6 +14,8 @@ use serde::{Deserialize, Serialize};
 
 /// The most a logo may be: BIMI's own limit for its SVGs.
 pub const MAX_LOGO: usize = 32 * 1024;
+/// The most `<use>` references a logo may have: each can draw everything before it again.
+const MOST_USES: usize = 16;
 /// How long a found logo, or that there is none, is kept before it is looked up again.
 const KEEP_LOGO: Duration = Duration::from_secs(7 * 24 * 60 * 60);
 const KEEP_NONE: Duration = Duration::from_secs(24 * 60 * 60);
@@ -28,6 +30,26 @@ struct Kept {
     svg: Option<Vec<u8>>,
 }
 
+/// The domain's logo as the store has it, without looking anything up: `Some(None)` when
+/// it is kept as having none, `None` when nothing (or nothing still fresh) is kept. For a
+/// message being read, where nothing may go out. Blocking (disk).
+pub fn kept(store: &crate::store::Store, domain: &str) -> Option<Option<Vec<u8>>> {
+    let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
+    let kept = store.load::<Kept>(&record_name(&domain).ok()?)?;
+    kept.is_fresh(now_ms()).then_some(kept.svg)
+}
+
+impl Kept {
+    fn is_fresh(&self, now: u64) -> bool {
+        let keep = if self.svg.is_some() {
+            KEEP_LOGO
+        } else {
+            KEEP_NONE
+        };
+        now.saturating_sub(self.at_ms) < keep.as_millis() as u64
+    }
+}
+
 /// The domain's logo (an SVG), from the store or else looked up and kept: `None` when it
 /// has none to show. Errors (offline, a resolver that doesn't answer) are not kept, so the
 /// next look tries again. Blocking (DNS and network on a miss).
@@ -35,15 +57,10 @@ pub fn logo(store: &crate::store::Store, domain: &str) -> Result<Option<Vec<u8>>
     let domain = domain.trim().trim_end_matches('.').to_ascii_lowercase();
     let name = record_name(&domain)?;
     let now = now_ms();
-    if let Some(kept) = store.load::<Kept>(&name) {
-        let keep = if kept.svg.is_some() {
-            KEEP_LOGO
-        } else {
-            KEEP_NONE
-        };
-        if now.saturating_sub(kept.at_ms) < keep.as_millis() as u64 {
-            return Ok(kept.svg);
-        }
+    if let Some(kept) = store.load::<Kept>(&name)
+        && kept.is_fresh(now)
+    {
+        return Ok(kept.svg);
     }
     let svg = match logo_url(&domain)? {
         Some(url) => fetch(&url)?,
@@ -196,9 +213,12 @@ fn is_plain_svg(bytes: &[u8]) -> bool {
             "javascript:",
             "<iframe",
             "<!entity",
+            "<!doctype",
+            "<image",
         ]
         .iter()
         .any(|bad| lower.contains(bad))
+        && lower.matches("<use").count() <= MOST_USES
 }
 
 fn now_ms() -> u64 {
@@ -294,6 +314,45 @@ mod tests {
         // No DNS or network here: it comes from the store.
         assert_eq!(logo(&store, "GitHub.com.").unwrap(), Some(svg));
         assert!(logo(&store, "not a domain").is_err());
+    }
+
+    #[test]
+    fn a_logo_that_links_an_image_or_reuses_too_much_is_refused() {
+        assert!(!is_plain_svg(
+            b"<svg><image href=\"file:///etc/hosts\"/></svg>"
+        ));
+        assert!(!is_plain_svg(
+            b"<!DOCTYPE svg [<!ENTITY a \"b\">]><svg></svg>"
+        ));
+        let many = format!("<svg>{}</svg>", "<use href=\"#a\"/>".repeat(MOST_USES + 1));
+        assert!(!is_plain_svg(many.as_bytes()));
+        let few = format!("<svg>{}</svg>", "<use href=\"#a\"/>".repeat(MOST_USES));
+        assert!(is_plain_svg(few.as_bytes()));
+    }
+
+    #[test]
+    fn a_kept_logo_is_given_without_any_lookup_and_nothing_else_is() {
+        let store = crate::store::Store::temp();
+        assert_eq!(kept(&store, "github.com"), None);
+        store
+            .save(
+                &record_name("github.com").unwrap(),
+                &Kept {
+                    at_ms: now_ms(),
+                    svg: None,
+                },
+            )
+            .unwrap();
+        assert_eq!(kept(&store, "GitHub.com"), Some(None));
+        let stale = Kept {
+            at_ms: now_ms() - KEEP_NONE.as_millis() as u64 - 1,
+            svg: None,
+        };
+        store
+            .save(&record_name("github.com").unwrap(), &stale)
+            .unwrap();
+        assert_eq!(kept(&store, "github.com"), None);
+        assert_eq!(kept(&store, "not a domain"), None);
     }
 
     #[test]

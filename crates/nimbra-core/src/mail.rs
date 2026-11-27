@@ -957,47 +957,6 @@ fn is_format(c: char) -> bool {
     )
 }
 
-/// Larger HTML bodies stay in the native reader only, and only this much of one is read.
-pub const MAX_HTML_BYTES: usize = 2 * 1024 * 1024;
-/// How much embedded images (`cid:` links) may add to a message's HTML.
-pub const INLINE_IMAGE_BUDGET: usize = 6 * 1024 * 1024;
-
-/// At most `max` bytes of `text`, cut at a character boundary.
-pub fn prefix(text: &str, max: usize) -> &str {
-    let mut end = max.min(text.len());
-    while !text.is_char_boundary(end) {
-        end -= 1;
-    }
-    text.get(..end).unwrap_or_default()
-}
-
-/// Replaces every `cid:` link to one embedded image with its data, when what that adds fits
-/// in `budget`, which it then takes from. Counted per link: one image linked a thousand
-/// times would otherwise grow the HTML a thousandfold.
-pub fn inline_image(
-    html: &mut String,
-    cid: &str,
-    mime: &str,
-    bytes: &[u8],
-    budget: &mut usize,
-) -> bool {
-    let reference = format!("cid:{cid}");
-    let links = html.matches(&reference).count();
-    let data_len = base64::encoded_len(bytes.len(), true)
-        .unwrap_or(usize::MAX)
-        .saturating_add(format!("data:{mime};base64,").len());
-    let Some(cost) = data_len.checked_mul(links).filter(|cost| *cost <= *budget) else {
-        return false;
-    };
-    *budget -= cost;
-    let data = format!(
-        "data:{mime};base64,{}",
-        base64::engine::general_purpose::STANDARD.encode(bytes)
-    );
-    *html = html.replace(&reference, &data);
-    true
-}
-
 /// The message a `mailto:` unsubscribe link asks for.
 pub struct UnsubscribeMail {
     pub to: String,
@@ -1201,6 +1160,9 @@ pub struct Summary {
     /// Each message's sender, as a bare lowercase address (for blocked senders).
     #[serde(default)]
     pub senders: Vec<String>,
+    /// Each message's authentication, as its provider recorded it (for sender pictures).
+    #[serde(default)]
+    pub sender_auth: Vec<crate::authentication::Auth>,
     /// Who each message was from and to, for address suggestions (`contacts.rs`), which
     /// learn them as the row is fetched. Not kept with the row: what was learnt is kept.
     #[serde(skip)]
@@ -1239,6 +1201,8 @@ pub struct Message {
     pub blocks: Vec<crate::rich::Block>,
     /// The original HTML body, if the message has one, for "Show original".
     pub html: Option<String>,
+    /// Whether it really is from its From domain (for sender pictures).
+    pub auth: crate::authentication::Auth,
 }
 
 /// `"Mira Kovač" <mira@example.com>` becomes `Mira Kovač`; a bare address stays as is.
@@ -1410,6 +1374,10 @@ pub trait Provider: Send + Sync {
     fn relabel(&self, id: &str, add: &[&str], remove: &[&str]) -> Result<()>;
     /// Unread and total threads for these label ids (for the sidebar).
     fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)>;
+    /// Threads in the inbox, all of them, where the server or a whole index says. Blocking.
+    fn inbox_threads(&self) -> Option<u32> {
+        None
+    }
     /// A page of the newest messages' people, in Sent (`sent`) or of the mail that came in,
     /// and where the next page starts: only the headers that name people. Nothing where
     /// the provider has no way to ask.
@@ -1425,34 +1393,59 @@ pub trait Provider: Send + Sync {
 /// The connection the app holds for an account.
 pub type Client = dyn Provider;
 
-/// The sender's domain, when the receiving provider says the message passed DMARC for it.
-/// Only the topmost `Authentication-Results` (`results`) counts: it is the provider's own,
-/// added last, while any below it came with the message and could say anything. The
-/// domain DMARC passed for (`header.from`) must be the From address's.
+/// The sender's domain, when Google's own `Authentication-Results` (`results`, the topmost
+/// one) says the message passed DMARC for it. Any header below it came with the message and
+/// could say anything, and so could the topmost one on a server that adds none of its own,
+/// so only Google's (`mx.google.com`) is believed. The domain DMARC passed for
+/// (`header.from`) must be the From address's.
 pub fn dmarc_domain(results: &str, from_address: &str) -> Option<String> {
-    let from = from_address
-        .trim()
-        .rsplit_once('@')
-        .map(|(_, domain)| domain.trim_end_matches('>').to_ascii_lowercase())
-        .filter(|domain| domain.contains('.') && !domain.is_empty())?;
-    results.split(';').skip(1).find_map(|method| {
-        let mut words = method.split_whitespace();
-        let result = words.next()?.to_ascii_lowercase();
-        if result != "dmarc=pass" {
-            return None;
-        }
-        let passed = method
-            .split_whitespace()
-            .find_map(|word| word.strip_prefix("header.from="))?
-            .trim_matches(|c| c == '"' || c == ';')
-            .to_ascii_lowercase();
-        (passed == from).then_some(from.clone())
-    })
+    use crate::authentication::Trusted;
+    let topmost = Some(results).filter(|results| !results.trim().is_empty());
+    crate::authentication::dmarc_domain(Trusted::Google, topmost, from_address)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_first_accounts_sign_in_ending_is_not_another_shown_accounts() {
+        let error = anyhow::Error::from(SignedOut::of(""));
+        assert_eq!(SignedOut::ended(&error, "b1"), SignInEnded::Other(Some("")));
+    }
+
+    #[test]
+    fn a_sign_in_that_is_no_accounts_yet_ends_neither_the_first_nor_another() {
+        let error = anyhow::Error::from(SignedOut::unclaimed());
+        assert_eq!(SignedOut::ended(&error, ""), SignInEnded::Other(None));
+        assert_eq!(SignedOut::ended(&error, "b1"), SignInEnded::Other(None));
+    }
+
+    #[test]
+    fn another_accounts_sign_in_ending_is_not_the_first_accounts() {
+        let error = anyhow::Error::from(SignedOut::of("b1"));
+        assert_eq!(SignedOut::ended(&error, ""), SignInEnded::Other(Some("b1")));
+    }
+
+    #[test]
+    fn the_shown_accounts_own_sign_in_ending_is_its_own() {
+        let first = anyhow::Error::from(SignedOut::of(""));
+        let other = anyhow::Error::from(SignedOut::of("b1"));
+        assert_eq!(SignedOut::ended(&first, ""), SignInEnded::Shown);
+        assert_eq!(SignedOut::ended(&other, "b1"), SignInEnded::Shown);
+    }
+
+    #[test]
+    fn a_sign_in_ending_under_context_is_still_found() {
+        let error = anyhow::Error::from(SignedOut::of("b1")).context("refused");
+        assert_eq!(SignedOut::ended(&error, "b1"), SignInEnded::Shown);
+    }
+
+    #[test]
+    fn other_errors_end_no_sign_in() {
+        let error = anyhow::Error::from(Offline);
+        assert_eq!(SignedOut::ended(&error, ""), SignInEnded::No);
+    }
 
     #[test]
     fn dmarc_passes_only_for_the_senders_own_domain() {
@@ -1461,14 +1454,19 @@ mod tests {
             dmarc_domain(google, "noreply@github.com"),
             Some("github.com".into())
         );
-        // Microsoft's way of writing it, and an address in any case.
+        // An address in any case.
+        assert_eq!(
+            dmarc_domain(google, "GitHub <NoReply@GitHub.com>"),
+            Some("github.com".into())
+        );
+        // Another server's header is not believed, however it is written.
         let microsoft = "spf=pass (sender IP is 1.2.3.4) smtp.mailfrom=stripe.com; dkim=pass (signature was verified) header.d=stripe.com;dmarc=pass action=none header.from=stripe.com;compauth=pass reason=100";
         assert_eq!(
             dmarc_domain(
                 &format!("mx.microsoft.com; {microsoft}"),
                 "Receipts@Stripe.com"
             ),
-            Some("stripe.com".into())
+            None
         );
         // Passed, but for another domain than the one the reader sees.
         assert_eq!(dmarc_domain(google, "security@paypal.com"), None);

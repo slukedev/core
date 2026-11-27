@@ -794,6 +794,7 @@ mod tests {
             id: "t".into(),
             sender: "Ana".into(),
             sender_address: String::new(),
+            sender_auth: Vec::new(),
             brand_domain: None,
             subject: String::new(),
             snippet: String::new(),

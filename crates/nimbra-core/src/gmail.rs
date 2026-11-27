@@ -1406,41 +1406,48 @@ impl Client {
             Call::get(&format!("{API}/threads/{id}")).query("format", "full"),
             None,
         )?;
-        let mut messages: Vec<Message> = thread
-            .messages
-            .iter()
-            .map(|m| Message {
-                from: person(m.header("From")),
-                to: people(m.header("To")),
-                cc: people(m.header("Cc")),
-                reply_to: people(m.header("Reply-To")).into_iter().next(),
-                attachments: m
-                    .payload
-                    .as_ref()
-                    .map(|p| attachments(p, &m.id))
-                    .unwrap_or_default(),
-                unsubscribe: unsubscribe_link(m.header("List-Unsubscribe")),
-                sender: sender_name(m.header("From")),
-                address: address_of(m.header("From")),
-                message_id: m.header("Message-ID").trim().to_string(),
-                others: people(m.header("To"))
-                    .into_iter()
-                    .chain(people(m.header("Cc")))
-                    .map(|p| p.address)
-                    .collect(),
-                snippet: decode_entities(&m.snippet),
-                timestamp_ms: m.timestamp_ms(),
-                blocks: m.payload.as_ref().map(body_blocks).unwrap_or_default(),
-                html: m
-                    .payload
-                    .as_ref()
-                    .and_then(|payload| find_part(payload, "text/html"))
-                    .and_then(decode_part)
-                    // Very large bodies stay in the native reader only.
-                    .filter(|bytes| bytes.len() <= crate::mail::MAX_HTML_BYTES)
-                    .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
-            })
-            .collect();
+        // Mail from anyone: a bug in reading it fails this thread, not the app.
+        let read = crate::contain::contained(|| {
+            thread
+                .messages
+                .iter()
+                .map(|m| Message {
+                    from: person(m.header("From")),
+                    to: people(m.header("To")),
+                    cc: people(m.header("Cc")),
+                    reply_to: people(m.header("Reply-To")).into_iter().next(),
+                    attachments: m
+                        .payload
+                        .as_ref()
+                        .map(|p| attachments(p, &m.id))
+                        .unwrap_or_default(),
+                    unsubscribe: unsubscribe_link(m.header("List-Unsubscribe")),
+                    sender: sender_name(m.header("From")),
+                    address: address_of(m.header("From")),
+                    message_id: m.header("Message-ID").trim().to_string(),
+                    others: people(m.header("To"))
+                        .into_iter()
+                        .chain(people(m.header("Cc")))
+                        .map(|p| p.address)
+                        .collect(),
+                    snippet: decode_entities(&m.snippet),
+                    timestamp_ms: m.timestamp_ms(),
+                    blocks: m.payload.as_ref().map(body_blocks).unwrap_or_default(),
+                    html: m
+                        .payload
+                        .as_ref()
+                        .and_then(|payload| find_part(payload, "text/html"))
+                        .and_then(decode_part)
+                        // Very large bodies stay in the native reader only.
+                        .filter(|bytes| bytes.len() <= mime::MAX_HTML_BYTES)
+                        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
+                    auth: authentication(m),
+                })
+                .collect::<Vec<Message>>()
+        });
+        let Some(mut messages) = read else {
+            bail!("That conversation could not be read.");
+        };
         // Images embedded in the message itself (`cid:` links) are inlined as data URLs,
         // so the original view can show them without any network access.
         for (message, raw) in messages.iter_mut().zip(&thread.messages) {
@@ -2155,6 +2162,7 @@ fn summary_of(thread: Thread, recipient: bool) -> Summary {
             .iter()
             .map(|m| address_of(m.header("From")).to_lowercase())
             .collect(),
+        sender_auth: thread.messages.iter().map(authentication).collect(),
         people: thread.messages.iter().map(met).collect(),
     }
 }
@@ -2383,6 +2391,14 @@ impl Part {
     }
 }
 
+/// What Gmail's own servers recorded about who sent the message: the topmost
+/// `Authentication-Results`, which they add above anything the sender wrote.
+fn authentication(message: &RawMessage) -> crate::authentication::Auth {
+    use crate::authentication::{Trusted, verdict};
+    let results = Some(message.header("Authentication-Results")).filter(|h| !h.is_empty());
+    verdict(Trusted::Google, results, message.header("From"))
+}
+
 impl RawMessage {
     fn header(&self, name: &str) -> &str {
         self.payload
@@ -2584,6 +2600,7 @@ mod tests {
                 .map(|m| m.iter().map(|l| l.to_string()).collect())
                 .collect(),
             senders: Vec::new(),
+            sender_auth: Vec::new(),
             people: Vec::new(),
         };
         let done = |messages: &[&[&str]]| View::Done.takes(&thread(messages), None);

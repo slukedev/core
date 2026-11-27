@@ -708,6 +708,21 @@ impl Client {
         Ok(!uids.is_empty())
     }
 
+    /// The domain whose brand logo may stand for the sender (`mail::dmarc_domain`): only on
+    /// Gmail's server, which writes its own `Authentication-Results` above whatever came with
+    /// a message. On any other, the sender may have written the topmost one.
+    fn brand_domain(&self, headers: &crate::mime::Headers) -> Option<String> {
+        if !self
+            .servers
+            .imap
+            .host
+            .eq_ignore_ascii_case("imap.gmail.com")
+        {
+            return None;
+        }
+        crate::mail::dmarc_domain(&headers.authentication, &headers.from.address)
+    }
+
     /// Fetches the list-row data of these messages, in batches.
     fn fetch_rows(
         &self,
@@ -755,8 +770,7 @@ impl Client {
                     .first()
                     .or(headers.in_reply_to.as_ref())
                     .unwrap_or(&message_id);
-                let dmarc_domain =
-                    crate::mail::dmarc_domain(&headers.authentication, &headers.from.address);
+                let dmarc_domain = self.brand_domain(&headers);
                 rows.push((
                     uid,
                     Entry {
@@ -2559,6 +2573,7 @@ fn summary(id: &str, copies: &[(&Folder, &Entry)], recipient: bool) -> Summary {
             .iter()
             .map(|m| m.from.address.trim().to_lowercase())
             .collect(),
+        sender_auth: Vec::new(),
         people,
     }
 }
@@ -3772,5 +3787,31 @@ mod live {
             std::thread::sleep(Duration::from_millis(50));
         }
         assert_eq!(Arc::strong_count(&watch), 1, "the IDLE thread stopped");
+    }
+
+    #[test]
+    fn a_message_on_a_server_that_is_not_googles_never_gets_a_brand_domain() {
+        let headers = crate::mime::headers(
+            b"Authentication-Results: mx.google.com; dmarc=pass header.from=bank.com\r\nFrom: Bank <alerts@bank.com>\r\nSubject: Hi\r\n\r\n",
+        )
+        .unwrap();
+        let on = |host: &str| {
+            let servers = Servers {
+                username: "me".into(),
+                imap: crate::servers::Server::new(host, 993, Security::Tls),
+                smtp: crate::servers::Server::new(host, 465, Security::Tls),
+            };
+            Client::new(
+                None,
+                String::new(),
+                servers,
+                Credential::Password(String::new()),
+            )
+        };
+        assert_eq!(on("imap.example.com").brand_domain(&headers), None);
+        assert_eq!(
+            on("IMAP.gmail.com").brand_domain(&headers),
+            Some("bank.com".into())
+        );
     }
 }

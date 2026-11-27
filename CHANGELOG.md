@@ -14,6 +14,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - chacha20poly1305 0.11, getrandom 0.4 and base64 0.23; the store's format on disk is unchanged.
 - `Settings` has new fields, `app` (every top-level key this build does not know, kept and written back as it was) and `unreadable_accounts`: code that builds a `Settings` field by field uses `..Settings::default()`.
 - `AccountRef` has a new field, `granted`: code that builds one field by field sets it too (`Vec::new()`). `Provider` has a new method with a default, `granted`.
+- `mail::Message` has a new field, `auth`, `mail::Summary` a new field, `sender_auth`, and `listing::Header` a new field, `auth`: code that builds them field by field sets them too (`Auth::Unknown`, `Vec::new()`).
 
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
@@ -25,6 +26,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `store::is_own` (records that hold the user's own work), `store::wipe_mail` (clears the mail kept for an account and keeps its own work), `Store::save_if`, `Store::clear_mail_soon`, `store::flush` and `store::writing`; `sending::NotRecorded`; `leaving::Steps::pending`.
 - `settings::dir` (where the settings file is, for an app's own files beside it), `settings::recovery` and `settings::Recovery` (what loading had to recover from, to tell the user once).
 - `accounts::sign_out`: what signing out on purpose does, `forget_secrets_and_mail` and then revoking the Google sign-in. `AccountRef::granted`: the scopes the last Google sign-in was granted, so the next one asks for all of them again.
+- `authentication`: whether a message is from the domain in its From line (`Auth::Pass`, `Fail`, `Unknown`), from the topmost `Authentication-Results` of a server known to write its own there (`Trusted::Google`, `mx.google.com`); `authentication::dmarc_domain` for brand logos. Gmail messages and rows carry it (`Message::auth`, `Summary::sender_auth`, `Header::auth`).
+- `bimi::kept(store, domain)`: a domain's logo from the store only, with no lookup, for a message being read.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
@@ -44,6 +47,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - A settings file with one value this build cannot read (a newer build's choice, say) no longer loses every account: each key is read alone and one that fails takes its default, an account this build cannot read is kept and written back, and a damaged file is set aside and the last good copy (`settings.json.bak`, or a save cut off between its moves) used instead.
 - Recent searches are no longer written to `settings.json`; an older file's are still read once, for the app to move into the account's encrypted store.
 - Signing out on purpose (`accounts::sign_out`) revokes the Google refresh token, so a copy of it taken earlier stops working too. The Swift API's `removeAccount` still only deletes what the device keeps (its documented behaviour).
+- Brand logos are no longer shown for mail whose authentication a server other than Google's could have written: `brand_domain` (and `mail::dmarc_domain`) come only from Google's own topmost `Authentication-Results` (`mx.google.com`) when DMARC passed for the From domain, for Gmail accounts and IMAP accounts on `imap.gmail.com`. On a server that adds no header of its own, the sender writes the topmost one, so a forged From could show a real brand's logo. This also removes logos for other IMAP accounts in the iOS app.
+- A brand logo with an `<image>` (which could draw local files), a DTD, or more than 16 `<use>` references is refused.
 
 ## [0.1.3] - 2026-11-27
 

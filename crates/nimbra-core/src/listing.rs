@@ -105,6 +105,9 @@ pub struct Header {
     pub unsubscribe: Option<String>,
     /// The RFC 5322 Message-ID, to reply to this message specifically.
     pub message_id: String,
+    /// Whether the message is from the domain in its From line, as its provider recorded it.
+    #[serde(default)]
+    pub auth: crate::authentication::Auth,
 }
 
 impl Header {
@@ -118,6 +121,7 @@ impl Header {
             attachments: message.attachments.clone(),
             unsubscribe: message.unsubscribe.clone(),
             message_id: message.message_id.clone(),
+            auth: message.auth,
         }
     }
 
@@ -1222,6 +1226,7 @@ mod tests {
             id: id.into(),
             sender: "Ana".into(),
             sender_address: String::new(),
+            sender_auth: Vec::new(),
             brand_domain: None,
             subject: "s".into(),
             snippet: "s".into(),

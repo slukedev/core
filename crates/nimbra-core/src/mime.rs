@@ -91,6 +91,9 @@ fn read_message(raw: &[u8], message_key: &str) -> Option<Message> {
         timestamp_ms: timestamp_ms(&parsed),
         blocks,
         html,
+        // Any server can write this header, and these servers are not known to put their
+        // own above it (see `pictures::auth`).
+        auth: crate::authentication::Auth::Unknown,
     })
 }
 
@@ -614,11 +617,11 @@ mod tests {
 
     #[test]
     fn only_the_topmost_authentication_results_is_kept() {
-        let raw = b"Authentication-Results: mx.example.net; dmarc=pass header.from=shop.com\r\nAuthentication-Results: evil.example; dmarc=pass header.from=bank.com\r\nFrom: Shop <hi@shop.com>\r\nSubject: Hi\r\n\r\n";
+        let raw = b"Authentication-Results: mx.google.com; dmarc=pass header.from=shop.com\r\nAuthentication-Results: evil.example; dmarc=pass header.from=bank.com\r\nFrom: Shop <hi@shop.com>\r\nSubject: Hi\r\n\r\n";
         let headers = headers(raw).unwrap();
         assert_eq!(
             headers.authentication,
-            "mx.example.net; dmarc=pass header.from=shop.com"
+            "mx.google.com; dmarc=pass header.from=shop.com"
         );
         assert_eq!(
             crate::mail::dmarc_domain(&headers.authentication, &headers.from.address),
