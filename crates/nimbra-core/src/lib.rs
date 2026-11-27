@@ -11,7 +11,8 @@
 //!   be answered by the app: iOS).
 //! - `mime`, `rich`: raw mail into the model, and HTML or text as styled blocks.
 //! - `store`: the encrypted on-disk store. `listing`: mailboxes as kept in it (rows, sync
-//!   from the change feed, All inboxes, the Split Inbox, labels).
+//!   from the change feed, All inboxes, the Split Inbox, labels); `kept`: their lists and
+//!   each thread's messages as records of their own.
 //! - `composing`: the HTML sent, a draft's signature, what a reply or forward starts with.
 //! - `notifying`, `watching`: which new mail notifies, the badge, mark-read timing; live
 //!   updates (IMAP IDLE, the check interval).
@@ -41,6 +42,7 @@ pub mod hostile;
 #[cfg(any(test, feature = "test-support"))]
 pub mod http_fake;
 pub mod imap_mail;
+pub mod kept;
 pub mod leaving;
 pub mod listing;
 pub mod mail;

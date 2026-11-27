@@ -33,9 +33,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `contacts::Contact` and `Contacts::set_people`: the people of the user's address books join the suggestions, after the people written to, lending their names.
 - `cleared`: each account's day, kept in its store (`cleared::RECORD`): the threads it cleared from its inbox today (Done, Trash, Archive, Snooze, Spam or Move, each counted once, an undone one uncounted), the week before, when the inbox reached zero, and the run of days it did (`Day`, `streak_of_all` for every account together); `Inbox` and `left` for how many threads the inbox still holds. Pure: the caller passes the local date it reads when it asks.
 - `Provider::inbox_threads`: every thread in the inbox where the server or a whole index can say (Gmail's label count; IMAP once its index holds the inbox back to its first message).
+- `kept`: a mailbox's list kept as one small record (`list-…`, rows without their messages) and each thread's messages as a record of their own (`body-…`, with the state of the thread they are of), at most `kept::KEEP_BODIES` (200) per account, the ones used longest ago going first. `kept::list`, `save_list`, `save_body`/`keep_body`, `read_body`, `fill`, `migrate`/`migrate_soon`. `Store::save_new`, `touch`, `prune`, `prune_soon`, `on_writer` and `Store::saved`.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
+- Opening a thread (`listing::keep_thread`) writes that thread's messages only, instead of every mailbox record that lists it, and reading a mailbox reads its list and only the messages kept for it. `listing::stored` still gives each row its messages where they are kept for the thread as listed now; `listing::find_kept` gives rows without them.
+- Mailboxes kept by 0.1.3 and earlier (`view-…`, `label-…`) are moved over when first read, or all at once with `kept::migrate`: the messages first, then the list, then the old record goes, no step replacing a newer record, so a move cut off anywhere is finished by the next read. A record that cannot be read is dropped (it held only mail that is downloaded again).
 
 ### Fixed
 - A panic while a lock was held no longer makes every later use of that lock panic too (contacts, IMAP and Microsoft connections, the settings writer): what the locks guard stays usable.

@@ -549,6 +549,12 @@ impl Store {
         );
     }
 
+    /// Runs `work` on the writer, after everything handed to it before and before anything
+    /// handed over after; reads wait for it. For work on many records at once.
+    pub fn on_writer(self: &Arc<Self>, work: impl FnOnce(&Store) + Send + 'static) {
+        self.hand_over(EVERY_RECORD, |_| {}, move |store, _| work(store));
+    }
+
     fn hand_over(
         self: &Arc<Self>,
         name: &str,
@@ -620,6 +626,61 @@ impl Store {
             .all(|(writer, ticket)| writer.wait_for(*ticket, deadline))
     }
 
+    /// Saves a record only where there is none on disk yet, so that it never takes the place
+    /// of a newer one. Whether it landed. Blocking.
+    pub fn save_new<T: Serialize + ?Sized>(&self, name: &str, value: &T) -> Result<bool> {
+        let path = self.path(name)?;
+        self.save_if(name, value, || !path.exists())
+    }
+
+    /// Marks a record as last used at `when`, for `prune_soon`.
+    pub fn touch(&self, name: &str, when: SystemTime) {
+        let Ok(path) = self.path(name) else {
+            return;
+        };
+        holding(&self.key(name), || {
+            let _ = File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(when));
+        });
+    }
+
+    /// Keeps the `keep` records starting with `prefix` that were used last (written or
+    /// `touch`ed) and deletes the others, on the writer after what was handed to it before.
+    pub fn prune_soon(self: &Arc<Self>, prefix: &str, keep: usize) {
+        self.hand_over(
+            prefix,
+            |_| {},
+            move |store, prefix| store.prune(prefix, keep),
+        );
+    }
+
+    /// `prune_soon` here and now. Blocking.
+    pub fn prune(&self, prefix: &str, keep: usize) {
+        let mut records: Vec<(SystemTime, String)> = self
+            .names(prefix)
+            .into_iter()
+            .filter_map(|name| {
+                let used = std::fs::metadata(self.path(&name).ok()?)
+                    .and_then(|meta| meta.modified())
+                    .ok()?;
+                Some((used, name))
+            })
+            .collect();
+        if records.len() <= keep {
+            return;
+        }
+        records.sort_unstable_by_key(|(used, _)| std::cmp::Reverse(*used));
+        for (_, name) in records.into_iter().skip(keep) {
+            if let Ok(path) = self.path(&name) {
+                holding(&self.key(&name), || {
+                    let _ = std::fs::remove_file(path);
+                });
+            }
+        }
+    }
+
     /// The records whose name starts with `prefix`.
     pub fn names(&self, prefix: &str) -> Vec<String> {
         let Ok(entries) = std::fs::read_dir(&self.dir) else {
@@ -673,6 +734,13 @@ impl Store {
     /// the store is open and `load` has the real answer, and for nothing else.
     pub fn saved_empty(account: &str, name: &str) -> bool {
         default_dir(account).is_ok_and(|dir| empty_list_at(&dir, name))
+    }
+
+    /// Whether a record is saved under `name`, as far as can be told without the key.
+    pub fn saved(account: &str, name: &str) -> bool {
+        default_dir(account)
+            .and_then(|dir| record_path(&dir, name))
+            .is_ok_and(|path| path.is_file())
     }
 
     fn path(&self, name: &str) -> Result<PathBuf> {

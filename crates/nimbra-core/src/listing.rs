@@ -569,13 +569,20 @@ pub struct Refreshed {
     pub relisted: bool,
 }
 
-/// A mailbox as the store keeps it, and the account's kept state. Search results are never
-/// kept. Blocking (disk).
+/// A mailbox as the store keeps it, each thread with its messages where they are kept for
+/// it as it is listed (`kept`). Search results are never kept. Blocking (disk).
 pub fn stored(store: &crate::store::Store, view: View, label_id: Option<&str>) -> Vec<Row> {
+    let mut rows = listed(store, view, label_id);
+    crate::kept::fill(store, &mut rows);
+    rows
+}
+
+/// A mailbox's list as the store keeps it, without the messages. Blocking (disk).
+fn listed(store: &crate::store::Store, view: View, label_id: Option<&str>) -> Vec<Row> {
     if matches!(view, View::Search | View::Every(_)) {
         return Vec::new();
     }
-    store.load(&record(view, label_id)).unwrap_or_default()
+    crate::kept::list(store, &record(view, label_id)).unwrap_or_default()
 }
 
 /// Brings a kept mailbox up to date, as the macOS app does for the one it shows: from the
@@ -621,7 +628,7 @@ pub fn refresh(
                     if let Some(counts) = synced.counts.filter(|c| !c.is_empty()) {
                         meta.counts = counts;
                     }
-                    store.save(&name, &rows)?;
+                    crate::kept::save_list(store, &name, &rows)?;
                     store.save(META, &meta)?;
                     return Ok(Refreshed {
                         rows,
@@ -646,13 +653,7 @@ pub fn refresh(
     )?;
     // Another account than the one the store was kept for: it starts clean.
     let cached = if meta.account.contains('@') && meta.account != page.email {
-        for kept in store
-            .names("view-")
-            .into_iter()
-            .chain(store.names("label-"))
-        {
-            store.remove(&kept);
-        }
+        crate::kept::forget_all(store);
         meta = Meta::default();
         Vec::new()
     } else {
@@ -676,7 +677,7 @@ pub fn refresh(
     if let Some(labels) = page.labels {
         meta.labels = labels;
     }
-    store.save(&name, &rows)?;
+    crate::kept::save_list(store, &name, &rows)?;
     store.save(META, &meta)?;
     Ok(Refreshed {
         rows,
@@ -696,7 +697,7 @@ pub fn more(
     page: &str,
 ) -> Result<(Vec<Row>, Option<String>)> {
     let (threads, next) = client.threads_page(view, label_id, PAGE, Some(page))?;
-    let mut rows = stored(store, view, label_id);
+    let mut rows = listed(store, view, label_id);
     let known: std::collections::HashSet<String> =
         rows.iter().filter_map(|row| row.id.clone()).collect();
     let fresh: Vec<Row> = threads
@@ -706,66 +707,32 @@ pub fn more(
         .collect();
     if !matches!(view, View::Search | View::Every(_)) {
         rows.extend(fresh.iter().cloned());
-        store.save(&record(view, label_id), &kept(&rows))?;
+        crate::kept::save_list(store, &record(view, label_id), &kept(&rows))?;
     }
     Ok((fresh, next))
 }
 
-/// Keeps a thread's messages with its row in every mailbox the store lists it in, so it
-/// opens at once, also offline. Blocking (disk).
+/// Keeps a thread's messages in a record of their own, as the thread is listed in a kept
+/// mailbox, so it opens at once, also offline. Writes that record only, however many
+/// mailboxes list the thread. Blocking (disk).
 pub fn keep_thread(
     store: &crate::store::Store,
     thread_id: &str,
     messages: Vec<mail::Message>,
 ) -> Result<()> {
-    let mut messages = Some(messages);
-    let mut filled: Option<Row> = None;
-    for name in store
-        .names("view-")
-        .into_iter()
-        .chain(store.names("label-"))
-    {
-        let Some(mut rows) = store.load::<Vec<Row>>(&name) else {
-            continue;
-        };
-        let Some(row) = rows
-            .iter_mut()
-            .take(KEEP_BODIES)
-            .find(|row| row.id.as_deref() == Some(thread_id))
-        else {
-            continue;
-        };
-        match (&filled, messages.take()) {
-            (Some(done), _) => {
-                row.participants = done.participants.clone();
-                row.earlier = done.earlier.clone();
-                row.body = done.body.clone();
-                row.reply = done.reply.clone();
-                row.reply_all = done.reply_all.clone();
-                row.html = done.html.clone();
-                row.header = done.header.clone();
-                row.loaded = true;
-            }
-            (None, Some(messages)) => {
-                row.fill(messages);
-                filled = Some(row.clone());
-            }
-            (None, None) => continue,
-        }
-        store.save(&name, &rows)?;
-    }
-    Ok(())
+    let Some(mut row) = find_kept(store, thread_id) else {
+        return Ok(());
+    };
+    row.fill(messages);
+    crate::kept::keep_body(store, &row)
 }
 
-/// A thread as kept with its row, when its messages are (`keep_thread`). Blocking (disk).
+/// A thread with its messages, when they are kept for it as it is listed (`keep_thread`).
+/// Blocking (disk).
 pub fn kept_thread(store: &crate::store::Store, thread_id: &str) -> Option<Row> {
-    store
-        .names("view-")
-        .into_iter()
-        .chain(store.names("label-"))
-        .filter_map(|name| store.load::<Vec<Row>>(&name))
-        .flatten()
-        .find(|row| row.loaded && row.id.as_deref() == Some(thread_id))
+    let mut row = find_kept(store, thread_id)?;
+    let body = crate::kept::read_body(store, &crate::kept::Version::of(&row)?)?;
+    body.put_in(&mut row).then_some(row)
 }
 
 // ------------------------------------------------------------------ mailboxes
@@ -788,13 +755,10 @@ pub fn to_inbox(view: View) -> mail::Change {
     }
 }
 
-/// A thread's row as some kept mailbox lists it. Blocking (disk).
+/// A thread's row as some kept mailbox lists it, without its messages. Blocking (disk).
 pub fn find_kept(store: &crate::store::Store, thread_id: &str) -> Option<Row> {
-    store
-        .names("view-")
+    crate::kept::lists(store)
         .into_iter()
-        .chain(store.names("label-"))
-        .filter_map(|name| store.load::<Vec<Row>>(&name))
         .flatten()
         .find(|row| row.id.as_deref() == Some(thread_id))
 }
@@ -1629,5 +1593,84 @@ mod tests {
             changes: 3,
         };
         assert!(!ahead.stands(3));
+    }
+
+    /// Every file of the store with its contents.
+    fn files(store: &Store) -> std::collections::BTreeMap<String, Vec<u8>> {
+        std::fs::read_dir(store.dir())
+            .unwrap()
+            .flatten()
+            .map(|entry| {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                (name, std::fs::read(entry.path()).unwrap())
+            })
+            .collect()
+    }
+
+    #[test]
+    fn opening_a_thread_listed_in_two_mailboxes_writes_one_record() {
+        let fake = Fake::new("me@example.com");
+        fake.add(Fake::thread("a", &["INBOX", "STARRED"], 1));
+        fake.add(Fake::thread("b", &["INBOX"], 2));
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        refresh(&*client, &store, View::Inbox, None).unwrap();
+        refresh(&*client, &store, View::Starred, None).unwrap();
+        let before = files(&store);
+
+        keep_thread(&store, "a", client.thread("a").unwrap()).unwrap();
+
+        let after = files(&store);
+        let written: Vec<&String> = after
+            .iter()
+            .filter(|(name, bytes)| before.get(*name) != Some(bytes))
+            .map(|(name, _)| name)
+            .collect();
+        assert_eq!(written.len(), 1, "{written:?}");
+        assert!(written[0].starts_with("body-"), "{written:?}");
+        for view in [View::Inbox, View::Starred] {
+            let rows = stored(&store, view, None);
+            let a = rows.iter().find(|row| row.id.as_deref() == Some("a"));
+            assert!(a.is_some_and(|row| row.loaded), "{view:?}");
+        }
+    }
+
+    #[test]
+    fn a_mailbox_kept_by_0_1_3_reads_back_with_its_messages_and_moves_over() {
+        let fake = Fake::new("me@example.com");
+        fake.add(Fake::thread("a", &["INBOX"], 1));
+        fake.add(Fake::thread("b", &["INBOX"], 2));
+        let client: Arc<mail::Client> = fake.clone();
+        let mut a = Row::from_summary(client.summary("a", false).unwrap());
+        a.fill(client.thread("a").unwrap());
+        let b = Row::from_summary(client.summary("b", false).unwrap());
+        let store = Store::temp();
+        // As nimbra-core 0.1.3 kept a mailbox: its rows, each with its messages if loaded.
+        store.save("view-0", &vec![b, a]).unwrap();
+
+        let rows = stored(&store, View::Inbox, None);
+
+        assert_eq!(ids(&rows), ["b", "a"]);
+        assert!(!rows[0].loaded);
+        assert!(rows[1].loaded && rows[1].body[0].text == "Body of a");
+        assert!(store.names("view-").is_empty());
+        assert_eq!(store.names("list-"), ["list-0"]);
+        assert!(kept_thread(&store, "a").is_some());
+    }
+
+    #[test]
+    fn a_thread_that_changed_since_its_messages_were_kept_is_read_again() {
+        let fake = Fake::new("me@example.com");
+        fake.add(Fake::thread("a", &["INBOX"], 1));
+        let client: Arc<mail::Client> = fake.clone();
+        let store = Store::temp();
+        refresh(&*client, &store, View::Inbox, None).unwrap();
+        keep_thread(&store, "a", client.thread("a").unwrap()).unwrap();
+        let mut rows = listed(&store, View::Inbox, None);
+        rows[0].snippet = "A reply since".into();
+        crate::kept::save_list(&store, &record(View::Inbox, None), &rows).unwrap();
+
+        assert!(kept_thread(&store, "a").is_none());
+        assert!(!stored(&store, View::Inbox, None)[0].loaded);
     }
 }
