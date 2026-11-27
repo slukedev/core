@@ -74,9 +74,21 @@ pub fn image_sources(blocks: &[Block]) -> Vec<String> {
 
 /// Plain-text mail: one block per paragraph, with bare URLs made clickable.
 pub fn from_text(paragraphs: Vec<String>) -> Vec<Block> {
+    let mut room = MAX_CHARS;
     paragraphs
         .into_iter()
         .take(MAX_BLOCKS)
+        .map_while(|text| {
+            if room == 0 {
+                return None;
+            }
+            let text: String = crate::mime::prefix(&text, room)
+                .chars()
+                .filter(|&c| !crate::mail::hides_text(c))
+                .collect();
+            room -= text.len();
+            Some(text)
+        })
         .map(|text| {
             let spans = find_urls(&text)
                 .into_iter()
@@ -143,7 +155,7 @@ fn build(html: &str, everything: bool) -> Vec<Block> {
 }
 
 fn read_html(html: &str, everything: bool) -> Vec<Block> {
-    let document = Html::parse_document(html);
+    let document = Html::parse_document(shallow(html));
     let mut builder = Builder {
         everything,
         ..Builder::default()
@@ -151,6 +163,46 @@ fn read_html(html: &str, everything: bool) -> Vec<Block> {
     builder.walk(document.root_element());
     builder.flush();
     builder.blocks
+}
+
+/// Deeper than mail is ever laid out (WebKit itself stops nesting at 512), and far short of
+/// where the parser, which walks up the open elements at each tag, would take hours.
+const MAX_DEPTH: usize = 2_000;
+
+/// `html` up to where its elements would nest deeper than `MAX_DEPTH`, by a count that
+/// errs on the deep side: elements the parser closes by itself are not counted.
+pub fn shallow(html: &str) -> &str {
+    const NEVER_OPEN: &[&[u8]] = &[
+        b"area", b"base", b"br", b"col", b"embed", b"hr", b"img", b"input", b"link", b"meta",
+        b"param", b"source", b"track", b"wbr", b"p", b"li", b"dt", b"dd", b"tr", b"td", b"th",
+        b"option",
+    ];
+    let bytes = html.as_bytes();
+    let mut depth = 0usize;
+    for (at, _) in html.match_indices('<') {
+        let rest = &bytes[at + 1..];
+        match rest.first() {
+            Some(b'/') => depth = depth.saturating_sub(1),
+            Some(first) if first.is_ascii_alphabetic() => {
+                let length = rest
+                    .iter()
+                    .take_while(|b| b.is_ascii_alphanumeric())
+                    .count();
+                let name = &rest[..length];
+                if !NEVER_OPEN
+                    .iter()
+                    .any(|void| void.eq_ignore_ascii_case(name))
+                {
+                    depth += 1;
+                    if depth > MAX_DEPTH {
+                        return &html[..at];
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    html
 }
 
 /// What is left to do, the next step last. A stack, not recursion: a message can nest
@@ -410,15 +462,15 @@ impl Builder {
     }
 
     fn push_text(&mut self, raw: &str) {
+        // One text node can be the whole message: it gets what is left of the budget.
+        let raw = crate::mime::prefix(raw, MAX_CHARS.saturating_sub(self.chars));
         let start = self.text.len();
         if self.preformatted {
-            self.text.push_str(raw);
+            self.text
+                .extend(raw.chars().filter(|&c| !crate::mail::hides_text(c)));
         } else {
             for c in raw.chars() {
-                if matches!(
-                    c,
-                    '\u{200b}' | '\u{200c}' | '\u{200d}' | '\u{feff}' | '\u{34f}' | '\u{ad}'
-                ) {
+                if crate::mail::hides_text(c) || matches!(c, '\u{200c}' | '\u{200d}' | '\u{34f}') {
                     continue;
                 }
                 if c.is_whitespace() || c == '\u{a0}' {
@@ -927,7 +979,7 @@ mod tests {
 
     #[test]
     fn deep_nesting_does_not_overflow_a_small_stack() {
-        let html = format!("{}deep", "<span>".repeat(100_000));
+        let html = format!("{}deep", "<span>".repeat(MAX_DEPTH - 10));
         let blocks = std::thread::Builder::new()
             .stack_size(512 * 1024)
             .spawn(move || from_html(&html))
@@ -968,5 +1020,21 @@ mod tests {
     fn huge_documents_are_capped() {
         let html = "<p>x</p>".repeat(5_000);
         assert_eq!(from_html(&html).len(), MAX_BLOCKS);
+    }
+
+    #[test]
+    fn hostile_text_and_html_are_read_without_a_panic() {
+        for text in crate::hostile::strings(0x7e47, 4_000) {
+            for range in find_urls(&text) {
+                assert!(text.get(range).is_some(), "{text:?}");
+            }
+            assert!(text.starts_with(shallow(&text)));
+            read_html(&text, true);
+        }
+        for text in crate::hostile::with_each_awkward("http{c}https://{c}t.example/{c}. <{c}p>") {
+            for range in find_urls(&text) {
+                assert!(text.get(range).is_some(), "{text:?}");
+            }
+        }
     }
 }

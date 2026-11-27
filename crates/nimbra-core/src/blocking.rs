@@ -186,9 +186,37 @@ fn seed(client: &mail::Client) -> Vec<String> {
     senders
 }
 
+/// Whether a thread is where unwanted mail is kept, Spam or Blocked (by its labels, or by
+/// being `listed` in one of them). Its remote images never load and it offers no Unsubscribe:
+/// both tell the sender the address is read.
+pub fn is_unwanted(labels: &[String], blocked: Option<&str>, listed: bool) -> bool {
+    listed
+        || labels
+            .iter()
+            .any(|l| l == "SPAM" || Some(l.as_str()) == blocked)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn spam_and_blocked_mail_is_unwanted() {
+        let labels = |l: &[&str]| l.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert!(is_unwanted(&labels(&["SPAM"]), None, false));
+        assert!(is_unwanted(
+            &labels(&["INBOX", "Label_9"]),
+            Some("Label_9"),
+            false
+        ));
+        assert!(is_unwanted(&labels(&[]), None, true));
+        assert!(!is_unwanted(
+            &labels(&["INBOX", "Label_3"]),
+            Some("Label_9"),
+            false
+        ));
+        assert!(!is_unwanted(&labels(&["INBOX"]), None, false));
+    }
 
     fn thread(messages: &[(&str, &[&str])]) -> Summary {
         Summary {

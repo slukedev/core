@@ -1199,6 +1199,58 @@ snippet(): "Body"
 "##
 );
 
+const BIDI: &[u8] = b"From: \"Bank \xe2\x81\xa6Support\xe2\x81\xa9\" <help@example.com>\n\
+Subject: Invoice \xe2\x80\xaegnp.exe \xd7\xa9\xd7\x9c\xd7\x95\xd7\x9d\xe2\x80\x8f!\n\
+Content-Type: multipart/mixed; boundary=\"d\"\n\
+\n\
+--d\n\
+Content-Type: text/plain; charset=utf-8\n\
+\n\
+Pay \xe2\x80\xae0001$\xe2\x80\xac now \xe2\x80\x8bplease.\n\
+--d\n\
+Content-Type: application/octet-stream\n\
+Content-Disposition: attachment; filename=\"photo\xe2\x80\xaegpj.exe\"\n\
+\n\
+MZ\n\
+--d--\n";
+
+pinned!(
+    bidi_controls_in_headers_body_and_names,
+    BIDI,
+    r##"from: "Bank Support" <"help@example.com">
+sender: "Bank Support"
+to: []
+cc: []
+reply_to: None
+others: 0
+message_id: ""
+timestamp_ms: 0
+unsubscribe: None
+snippet: "Pay 0001$ now please."
+html: none
+blocks: 1
+  Paragraph q0 "Pay 0001$ now please." []
+attachment 2 "photogpj.exe" application/octet-stream 2 Some("2 bytes 4d5a")
+headers.message_id: ""
+headers.in_reply_to: None
+headers.references: 0 None None
+headers.from: "Bank Support" <"help@example.com">
+headers.to: []
+headers.subject: "Invoice gnp.exe שלום\u{200f}!"
+headers.timestamp_ms: 0
+draft.to: ""
+draft.cc: ""
+draft.bcc: ""
+draft.subject: "Invoice \u{202e}gnp.exe שלום\u{200f}!"
+draft.body: "Pay \u{202e}0001$\u{202c} now \u{200b}please."
+draft.quoted: None
+draft.html: false
+draft.reply: None
+draft.attachments: 1
+snippet(): "Pay 0001$ now please."
+"##
+);
+
 const CUT_QUOTED_PRINTABLE: &[u8] = b"From: a@example.com\n\
 Content-Type: text/plain; charset=utf-8\n\
 Content-Transfer-Encoding: quoted-printable\n\
@@ -1340,5 +1392,55 @@ draft.html: false
 draft.reply: None
 draft.attachments: 0
 snippet(): ""
+"##
+);
+
+fn huge_headers() -> Vec<u8> {
+    let to: Vec<String> = (0..3_000).map(|n| format!("p{n}@example.com")).collect();
+    let references: Vec<String> = (0..500).map(|n| format!("<r{n}@example.com>")).collect();
+    format!(
+        "From: \"{}\" <a@example.com>\nTo: {}\nReferences: {}\nSubject: {}\nX-Long: {}\n\nbody\n",
+        "N".repeat(3_000),
+        to.join(", "),
+        references.join("\n "),
+        "word ".repeat(20_000),
+        "x".repeat(200_000),
+    )
+    .into_bytes()
+}
+
+pinned!(
+    huge_headers_are_capped,
+    huge_headers(),
+    r##"from: "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"… (1000 chars) <"a@example.com">
+sender: "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"… (1000 chars)
+to: ["" <"p0@example.com">, "" <"p1@example.com">, "" <"p2@example.com">, "" <"p3@example.com">, … (3000 in all)]
+cc: []
+reply_to: None
+others: 3000
+message_id: ""
+timestamp_ms: 0
+unsubscribe: None
+snippet: "body"
+html: none
+blocks: 1
+  Paragraph q0 "body" []
+headers.message_id: ""
+headers.in_reply_to: None
+headers.references: 200 Some("<r0@example.com>") Some("<r499@example.com>")
+headers.from: "NNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNNN"… (1000 chars) <"a@example.com">
+headers.to: ["" <"p0@example.com">, "" <"p1@example.com">, "" <"p2@example.com">, "" <"p3@example.com">, … (3000 in all)]
+headers.subject: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "… (1000 chars)
+headers.timestamp_ms: 0
+draft.to: "p0@example.com, p1@example.com, p2@example.com, p3@example.com, p4@example.com, p5@example.com, p6@example.com, p7@example.com, p8@example.com, p9@example.com, p10@example.com, p11@example.com, p12@example.com, p13@example.com, p14@example."… (55888 chars)
+draft.cc: ""
+draft.bcc: ""
+draft.subject: "word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word word "… (99999 chars)
+draft.body: "body"
+draft.quoted: None
+draft.html: false
+draft.reply: None
+draft.attachments: 0
+snippet(): "body"
 "##
 );

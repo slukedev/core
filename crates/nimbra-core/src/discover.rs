@@ -1114,4 +1114,18 @@ mod tests {
         );
         assert_eq!(parse("", "a@x.org"), None);
     }
+
+    #[test]
+    fn hostile_settings_files_are_read_without_a_panic() {
+        for xml in crate::hostile::strings(0xd15c, 20_000) {
+            let xml = strip_comments(&xml);
+            for (attributes, _) in elements(&xml, "port")
+                .into_iter()
+                .chain(elements(&xml, "p"))
+            {
+                attribute(attributes, "type");
+            }
+            parse(&xml, "a@t.example");
+        }
+    }
 }

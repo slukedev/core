@@ -3092,6 +3092,16 @@ mod tests {
         // Done holds what is in no inbox: this thread is not.
         assert!(!View::Done.takes(&row, None) || !row.labels.contains(&"INBOX".to_string()));
     }
+
+    #[test]
+    fn hostile_folder_names_are_decoded_without_a_panic() {
+        for name in crate::hostile::strings(0x17a9, 20_000) {
+            decode_utf7(&name);
+        }
+        for name in crate::hostile::with_each_awkward("&{c}-&AOk{c}-&-{c}&") {
+            decode_utf7(&name);
+        }
+    }
 }
 
 /// Against real servers, when asked for (`cargo test -- --ignored live`): IMAP on

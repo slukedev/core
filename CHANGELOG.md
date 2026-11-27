@@ -10,12 +10,15 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
 - `rich::text_of_html`: the text of an HTML body, a paragraph to a line, quoted history and form text included. Mail with only an HTML part is quoted and previewed through it.
+- `blocking::unwanted`: whether a thread is in Spam or Blocked, where remote images never load and Unsubscribe is not offered. `mail::gmail_link`: where Gmail shows a thread for an account.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
 
 ### Fixed
 - A panic while a lock was held no longer makes every later use of that lock panic too (contacts, IMAP and Microsoft connections, the settings writer): what the locks guard stays usable.
+- Hostile mail is read in bounded time and memory: HTML is cut where its elements would nest past 2,000 (deeper mail took the HTML parser hours), each text node and the whole text take at most 60,000 characters, and subjects and names at most 1,000.
+- Bidi overrides and isolates and other characters that reorder or hide text are dropped from subjects, names, file names and the text shown; right-to-left text and its marks stay.
 
 ## [0.1.3] - 2026-11-27
 

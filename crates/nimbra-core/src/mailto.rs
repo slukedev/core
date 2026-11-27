@@ -342,4 +342,12 @@ mod tests {
         assert!(!is_mailto("https://a"));
         assert!(!is_mailto("mailté:"));
     }
+
+    #[test]
+    fn hostile_mail_links_are_read_without_a_panic() {
+        for link in crate::hostile::strings(0x3a11, 20_000) {
+            parse(&format!("mailto:{link}"));
+            is_mailto(&link);
+        }
+    }
 }

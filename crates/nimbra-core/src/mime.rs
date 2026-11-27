@@ -163,7 +163,7 @@ fn read_headers(raw_header_bytes: &[u8]) -> Option<Headers> {
         from: from_of(&parsed),
         to: people_of(parsed.all_to()),
         cc: people_of(parsed.all_cc()),
-        subject: parsed.subject().map(clean_header).unwrap_or_default(),
+        subject: parsed.subject().map(mail::shown_header).unwrap_or_default(),
         timestamp_ms: timestamp_ms(&parsed),
         // The first in the block, the topmost: `get` would give the last one, which the
         // sender could have written.
@@ -283,7 +283,7 @@ fn person_of(mailbox: Mailbox) -> Person {
     let address = mailbox.address().map(clean_header).unwrap_or_default();
     let name = mailbox
         .name()
-        .map(|name| clean_header(name).trim_matches('"').trim().to_string())
+        .map(|name| mail::shown_header(name.trim_matches('"').trim()))
         .unwrap_or_default();
     let name = if name == address { String::new() } else { name };
     Person { name, address }
@@ -416,7 +416,9 @@ fn preview(text: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .chars()
-        .filter(|c| !c.is_control() && !['\u{200c}', '\u{200b}', '\u{feff}', '\u{34f}'].contains(c))
+        .filter(|&c| {
+            !c.is_control() && !mail::hides_text(c) && !matches!(c, '\u{200c}' | '\u{34f}')
+        })
         .take(SNIPPET_CHARS)
         .collect::<String>()
         .trim()
@@ -631,6 +633,16 @@ mod tests {
     /// The size of the GCD worker threads GPUI's background executor runs on.
     const SMALL_STACK: usize = 512 * 1024;
 
+    /// An HTML-only message the reader hides (it is all quoted), nested `depth` deep.
+    fn hostile_nesting(depth: usize) -> Vec<u8> {
+        format!(
+            "From: a@example.com\r\nSubject: deep\r\nContent-Type: text/html\r\n\r\n\
+             <table><tr><td><div class=\"gmail_quote\">{}x",
+            "<div>".repeat(depth)
+        )
+        .into_bytes()
+    }
+
     fn read_on_a_small_stack(raw: Vec<u8>) -> Message {
         std::thread::Builder::new()
             .stack_size(SMALL_STACK)
@@ -639,6 +651,18 @@ mod tests {
             .join()
             .expect("reading the message overflowed its stack")
             .unwrap()
+    }
+
+    #[test]
+    fn deeply_nested_html_only_mail_is_read_on_a_small_stack() {
+        let read = read_on_a_small_stack(hostile_nesting(1_900));
+        assert_eq!(read.blocks[0].text, "x");
+    }
+
+    #[test]
+    fn nesting_past_what_any_mail_needs_is_cut_rather_than_parsed() {
+        // The audit's message: parsing it whole takes the parser hours.
+        read_on_a_small_stack(hostile_nesting(300_000));
     }
 
     fn html_message(html: &str) -> Message {
@@ -674,6 +698,19 @@ mod tests {
         raw += "Content-Type: text/plain\r\n\r\nx\r\n";
         let read = read_on_a_small_stack(raw.into_bytes());
         assert!(read.blocks.is_empty() && read.attachments.is_empty());
+    }
+
+    #[test]
+    fn a_huge_subject_and_name_are_capped_and_cleaned() {
+        let raw = format!(
+            "From: \"{}\u{202E}x\" <a@example.com>\r\nSubject: {}\u{2066}\r\n\r\n",
+            "n".repeat(5_000),
+            "s ".repeat(100_000)
+        );
+        let headers = headers(raw.as_bytes()).unwrap();
+        assert!(headers.subject.chars().count() <= 1_000);
+        assert!(headers.from.name.chars().count() <= 1_000);
+        assert!(!headers.subject.contains('\u{2066}') && !headers.from.name.contains('\u{202E}'));
     }
 
     #[test]
@@ -1054,5 +1091,25 @@ mod tests {
         assert!(message(b"", "k").is_none() && headers(b"").is_none());
         assert_eq!(snippet(b""), "");
         assert!(attachment(b"", "0").is_none());
+    }
+
+    #[test]
+    fn hostile_html_and_headers_are_read_without_a_panic() {
+        let images: HashMap<String, ()> = [("x".to_string(), ())].into();
+        let load = |_: &str, _: &(), _: usize| {
+            Some(Embedded {
+                mime: "image/png".into(),
+                bytes: Cow::Borrowed(b"a".as_slice()),
+            })
+        };
+        for html in crate::hostile::strings(0xc1d, 20_000) {
+            inline_cid_images(&html, &images, load);
+            let raw = format!("Subject: {html}\r\nContent-Type: text/html\r\n\r\n{html}");
+            read_headers(raw.as_bytes());
+            read_snippet(raw.as_bytes());
+        }
+        for html in crate::hostile::with_each_awkward("<img src=\"{c}cid:x{c}\">cid:{c}x") {
+            inline_cid_images(&html, &images, load);
+        }
     }
 }

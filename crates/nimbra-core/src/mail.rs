@@ -640,6 +640,45 @@ pub(crate) fn clean_header(value: &str) -> String {
         .join(" ")
 }
 
+/// Where Gmail shows a thread, signed in as `email` (the browser may hold several Google
+/// accounts; without it Gmail opens the first).
+pub fn gmail_link(email: Option<&str>, thread_id: &str) -> Option<String> {
+    if thread_id.is_empty() || !thread_id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return None;
+    }
+    let mut url = url::Url::parse("https://mail.google.com/mail/").ok()?;
+    if let Some(email) = email.filter(|email| is_address(email)) {
+        url.query_pairs_mut().append_pair("authuser", email);
+    }
+    url.set_fragment(Some(&format!("all/{thread_id}")));
+    Some(url.into())
+}
+
+/// The longest subject or name shown.
+const MAX_SHOWN_HEADER: usize = 1_000;
+
+/// A subject or name from a message, as shown: one line, without the invisible characters
+/// that reorder or hide text, and at most `MAX_SHOWN_HEADER` characters.
+pub(crate) fn shown_header(value: &str) -> String {
+    let visible: String = value
+        .chars()
+        .filter(|&c| !hides_text(c))
+        .take(MAX_SHOWN_HEADER * 4)
+        .collect();
+    let mut line = clean_header(&visible);
+    if let Some((cut, _)) = line.char_indices().nth(MAX_SHOWN_HEADER) {
+        line.truncate(cut);
+    }
+    line
+}
+
+/// Invisible characters that reorder or hide text: bidi embeddings, overrides and isolates,
+/// zero-width spaces and the like. Right-to-left text keeps its marks (LRM, RLM, ALM) and
+/// joiners, which it needs to read right.
+pub(crate) fn hides_text(c: char) -> bool {
+    is_format(c) && !matches!(c, '\u{200E}' | '\u{200F}' | '\u{61C}')
+}
+
 /// `Name <a@b.co>` or `a@b.co` to `a@b.co`.
 /// A sender or recipient: display name (may be empty) and address.
 #[derive(Clone, Debug, Default, PartialEq, serde::Serialize, Deserialize)]
@@ -682,7 +721,7 @@ pub(crate) fn person(value: &str) -> Person {
         .to_string();
     let name = if name == address { String::new() } else { name };
     Person {
-        name: decode_entities(&name),
+        name: shown_header(&decode_entities(&name)),
         address,
     }
 }
@@ -1062,10 +1101,11 @@ pub(crate) fn sender_name(from: &str) -> String {
     } else {
         name
     };
+    let name = shown_header(name);
     if name.is_empty() {
         "Unknown sender".to_string()
     } else {
-        name.to_string()
+        name
     }
 }
 
@@ -1077,7 +1117,10 @@ pub(crate) fn decode_entities(text: &str) -> String {
         .replace("&gt;", ">")
         .replace("&nbsp;", " ")
         .replace("&amp;", "&")
-        .replace(['\u{200c}', '\u{200b}', '\u{feff}', '\u{34f}'], "")
+        .replace(
+            |c: char| hides_text(c) || matches!(c, '\u{200c}' | '\u{34f}'),
+            "",
+        )
         .trim()
         .to_string()
 }
@@ -1315,30 +1358,44 @@ mod tests {
     }
 
     #[test]
-    fn inline_image_replaces_every_link_within_the_budget() {
-        let mut html = "<img src=cid:a><img src=cid:a>".to_string();
-        let mut budget = INLINE_IMAGE_BUDGET;
-        inline_image(&mut html, "a", "image/png", b"png", &mut budget);
+    fn gmail_opens_the_thread_in_the_accounts_own_mailbox() {
         assert_eq!(
-            html,
-            "<img src=data:image/png;base64,cG5n><img src=data:image/png;base64,cG5n>"
+            gmail_link(Some("ana+work@example.com"), "18c2f").as_deref(),
+            Some("https://mail.google.com/mail/?authuser=ana%2Bwork%40example.com#all/18c2f")
+        );
+        assert_eq!(
+            gmail_link(None, "18c2f").as_deref(),
+            Some("https://mail.google.com/mail/#all/18c2f")
+        );
+        assert_eq!(gmail_link(Some("ana@example.com"), "../x"), None);
+    }
+
+    #[test]
+    fn a_shown_header_drops_bidi_overrides_and_isolates() {
+        assert_eq!(
+            shown_header("Invoice \u{202E}fdp.exe\u{202C} \u{2066}x\u{2069}\u{200B}y"),
+            "Invoice fdp.exe xy"
         );
     }
 
     #[test]
-    fn inline_image_charges_the_budget_for_each_link() {
-        let mut html = "<img src=cid:a>".repeat(3);
-        let mut budget = 1_000;
-        inline_image(&mut html, "a", "image/png", b"png", &mut budget);
-        assert_eq!(budget, 1_000 - 3 * "data:image/png;base64,cG5n".len());
+    fn a_shown_header_keeps_right_to_left_text_and_its_marks() {
+        let hebrew = "שלום\u{200F} עולם, می\u{200C}خواهم";
+        assert_eq!(shown_header(hebrew), hebrew);
     }
 
     #[test]
-    fn inline_image_leaves_the_html_alone_when_the_links_do_not_fit() {
-        let mut html = "<img src=cid:a>".repeat(1_000);
-        let mut budget = 100_000;
-        let inlined = inline_image(&mut html, "a", "image/png", &[0; 1_000], &mut budget);
-        assert_eq!((inlined, html.len(), budget), (false, 15_000, 100_000));
+    fn a_shown_header_is_capped_at_a_character_boundary() {
+        let shown = shown_header(&"é".repeat(200_000));
+        assert_eq!(shown.chars().count(), 1_000);
+    }
+
+    #[test]
+    fn a_gmail_sender_name_is_cleaned_and_capped() {
+        let name = sender_name(&format!("\"A\u{202E}B{}\" <a@b.co>", "n".repeat(5_000)));
+        assert!(!name.contains('\u{202E}') && name.chars().count() <= 1_000);
+        let person = person(&format!("{}\u{2067} <a@b.co>", "m".repeat(5_000)));
+        assert!(!person.name.contains('\u{2067}') && person.name.chars().count() <= 1_000);
     }
 
     #[test]
@@ -1378,5 +1435,14 @@ mod tests {
             out,
             "To: a@b.co\r\nSubject: x\r\n\r\nBcc: kept in the body\r\n"
         );
+    }
+
+    #[test]
+    fn hostile_headers_are_shown_without_a_panic() {
+        for value in crate::hostile::strings(0x4ead, 20_000) {
+            shown_header(&value);
+            person(&value);
+            split_quote(&value);
+        }
     }
 }

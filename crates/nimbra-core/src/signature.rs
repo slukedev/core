@@ -1106,4 +1106,20 @@ mod tests {
         assert_eq!(clean_name("Work\nsig"), "Work sig");
         assert_eq!(clean_name(&"n".repeat(100)).chars().count(), NAME_LIMIT);
     }
+
+    #[test]
+    fn hostile_html_is_cleaned_without_a_panic_and_stays_inert() {
+        for text in crate::hostile::strings(0x5157, 3_000)
+            .chain(crate::hostile::with_each_awkward(
+                "<a href=\"https://x.example/{c}\">{c}</a>",
+            ))
+            .chain(crate::hostile::with_each_awkward(
+                "<img src=\"cid:{c}\" style=\"{c}\">",
+            ))
+        {
+            let cleaned = clean(&text);
+            assert!(cleaned.len() <= HTML_LIMIT, "{text:?}");
+            has_no(&cleaned, &["<script", "<style", "<link", "javascript:"]);
+        }
+    }
 }
