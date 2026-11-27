@@ -28,6 +28,7 @@ pub mod accounts;
 pub mod authentication;
 pub mod bimi;
 pub mod blocking;
+pub mod cleared;
 pub mod composing;
 pub mod contacts;
 pub mod contain;

@@ -9,7 +9,8 @@
 //!
 //! Records hold either mail fetched from the server, which can always be fetched again, or
 //! the user's own work that exists nowhere else yet (`is_own`): a message being sent, the
-//! offline queue, send later, snoozes, blocked senders. Those are flushed to the disk before a write counts as done, and survive
+//! offline queue, send later, snoozes, blocked senders, the day's progress and streak
+//! (`cleared`). Those are flushed to the disk before a write counts as done, and survive
 //! clearing the mail kept here.
 //!
 //! The main thread never writes or waits: it hands records to one writer thread
@@ -74,7 +75,10 @@ thread_local! {
 pub fn is_own(name: &str) -> bool {
     name.starts_with("sending-")
         || name.starts_with("due-")
-        || matches!(name, "outbox" | "scheduled" | "snoozed" | "blocked")
+        || matches!(
+            name,
+            "outbox" | "scheduled" | "snoozed" | "blocked" | crate::cleared::RECORD
+        )
 }
 
 type Task = Box<dyn FnOnce() + Send>;
