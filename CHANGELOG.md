@@ -16,6 +16,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `AccountRef` has a new field, `granted`: code that builds one field by field sets it too (`Vec::new()`). `Provider` has a new method with a default, `granted`.
 - `mail::Message` has a new field, `auth`, `mail::Summary` a new field, `sender_auth`, and `listing::Header` a new field, `auth`: code that builds them field by field sets them too (`Auth::Unknown`, `Vec::new()`).
 - `AccountRef` has a new field, `contact_pictures`: code that builds one field by field sets it too (`false`). `Provider` has a new method with a default, `contacts_get`.
+- `listing::Row` has new fields, `their_address` and `their_auth`: code that builds one field by field sets them too (`String::new()`, `Auth::Unknown`), or uses `..Row::default()`.
 
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
@@ -34,10 +35,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `cleared`: each account's day, kept in its store (`cleared::RECORD`): the threads it cleared from its inbox today (Done, Trash, Archive, Snooze, Spam or Move, each counted once, an undone one uncounted), the week before, when the inbox reached zero, and the run of days it did (`Day`, `streak_of_all` for every account together); `Inbox` and `left` for how many threads the inbox still holds. Pure: the caller passes the local date it reads when it asks.
 - `Provider::inbox_threads`: every thread in the inbox where the server or a whole index can say (Gmail's label count; IMAP once its index holds the inbox back to its first message).
 - `kept`: a mailbox's list kept as one small record (`list-…`, rows without their messages) and each thread's messages as a record of their own (`body-…`, with the state of the thread they are of), at most `kept::KEEP_BODIES` (200) per account, the ones used longest ago going first. `kept::list`, `save_list`, `save_body`/`keep_body`, `read_body`, `fill`, `migrate`/`migrate_soon`. `Store::save_new`, `touch`, `prune`, `prune_soon`, `on_writer` and `Store::saved`.
+- `listing::Row::their_address` and `their_auth`: the latest sender who is not the user (`Summary::theirs`) and whether that message passed authentication, set by `Row::from_summary` and kept with the row's list, so stored, synced and All inboxes rows keep what sender pictures need. Rows kept before read with an empty address and `Auth::Unknown`.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
 - Opening a thread (`listing::keep_thread`) writes that thread's messages only, instead of every mailbox record that lists it, and reading a mailbox reads its list and only the messages kept for it. `listing::stored` still gives each row its messages where they are kept for the thread as listed now; `listing::find_kept` gives rows without them.
+- The rows' format (`listing::ROWS`) is 2: each kept mailbox is listed afresh once (its first page), and Gmail's kept summaries are read again once, so their rows gain `their_address` and `their_auth`.
 - Mailboxes kept by 0.1.3 and earlier (`view-…`, `label-…`) are moved over when first read, or all at once with `kept::migrate`: the messages first, then the list, then the old record goes, no step replacing a newer record, so a move cut off anywhere is finished by the next read. A record that cannot be read is dropped (it held only mail that is downloaded again).
 
 ### Fixed

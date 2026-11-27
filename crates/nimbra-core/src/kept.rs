@@ -259,6 +259,7 @@ mod tests {
     use std::time::Instant;
 
     use super::*;
+    use crate::authentication::Auth;
     use crate::rich;
 
     const PARAGRAPH: &str = "Thanks for the notes on the draft. I went through each section again and \
@@ -549,6 +550,71 @@ mod tests {
         let filled: Vec<bool> = rows.iter().map(|row| row.loaded).collect();
         assert_eq!(filled, [true, false, false, false]);
         assert_eq!(rows[0].body, old[0].body);
+    }
+
+    fn authenticated(id: &str, at: i64) -> Row {
+        Row {
+            sender_address: "ana@example.com".into(),
+            their_address: "ana@example.com".into(),
+            their_auth: Auth::Pass,
+            ..loaded(id, "snippet", at)
+        }
+    }
+
+    #[test]
+    fn a_kept_list_keeps_each_rows_sender_and_authentication() {
+        let store = held(Store::temp());
+        let mut rows = vec![authenticated("t1", 2), authenticated("t2", 1)];
+        rows[1].their_auth = Auth::Fail;
+        keep_body(&store, &rows[0]).unwrap();
+        save_list(&store, "view-0", &rows).unwrap();
+        let mut back = list(&store, "view-0").unwrap();
+        fill(&store, &mut back);
+        let kept: Vec<(&str, Auth, bool)> = back
+            .iter()
+            .map(|row| (row.their_address.as_str(), row.their_auth, row.loaded))
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                ("ana@example.com", Auth::Pass, true),
+                ("ana@example.com", Auth::Fail, false)
+            ]
+        );
+    }
+
+    #[test]
+    fn rows_kept_before_their_sender_was_known_read_as_unauthenticated() {
+        // As this version writes a row, less what it added.
+        let old = |row: &Row| {
+            let mut value = serde_json::to_value(listed(row)).unwrap();
+            let fields = value.as_object_mut().unwrap();
+            assert!(fields.remove("their_address").is_some());
+            assert!(fields.remove("their_auth").is_some());
+            value
+        };
+        let store = held(Store::temp());
+        let row = authenticated("t1", 1);
+        // A split list, and a mailbox kept before the split (moved over as it is read).
+        store.save("list-1", &[old(&row)]).unwrap();
+        store.save("view-2", &[old(&row)]).unwrap();
+        // And one written by hand, with only what rows had long ago.
+        let written: Vec<Row> = serde_json::from_str(
+            r#"[{"id":"t1","sender":"Ana","sender_address":"ana@example.com",
+                 "subject":"Draft","snippet":"snippet","thread":null,"unread":true,
+                 "starred":false,"timestamp_ms":1,"labels":["INBOX"],"account":null}]"#,
+        )
+        .unwrap();
+        for rows in [
+            list(&store, "view-1").unwrap(),
+            list(&store, "view-2").unwrap(),
+            written,
+        ] {
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].sender_address, "ana@example.com");
+            assert_eq!(rows[0].their_address, "");
+            assert_eq!(rows[0].their_auth, Auth::Unknown);
+        }
     }
 
     /// Before and after on a mailbox of 300 rows with 100 threads' messages:

@@ -15,6 +15,7 @@ use std::sync::Arc;
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 
+use crate::authentication::Auth;
 use crate::mail::{self, Label, Summary, View};
 use crate::rich::{self, Block};
 
@@ -168,6 +169,16 @@ pub struct Row {
     /// Whose brand logo may stand for the sender (`Summary::brand_domain`).
     #[serde(default)]
     pub brand_domain: Option<String>,
+    /// The bare lowercase address of the latest message that is not the user's own
+    /// (`Summary::theirs`), for its sender's picture. Unlike `sender_address`, never a
+    /// recipient. Empty for rows kept before it was, and for sample data.
+    #[serde(default)]
+    pub their_address: String,
+    /// Whether that message really is from `their_address`, as its provider recorded it
+    /// (`Summary::sender_auth`). Rows kept before it was read as `Auth::Unknown`, so
+    /// nothing old counts as authenticated.
+    #[serde(default)]
+    pub their_auth: Auth,
     pub subject: String,
     pub snippet: String,
     /// How many messages, as shown beside the row when there is more than one.
@@ -201,7 +212,17 @@ pub struct Row {
 impl Row {
     /// A list row for a thread. Its messages are filled in by [`Row::fill`].
     pub fn from_summary(summary: Summary) -> Self {
+        let theirs = summary.theirs();
+        let their_address = theirs
+            .and_then(|i| summary.senders.get(i))
+            .map(|address| address.trim().to_lowercase())
+            .unwrap_or_default();
+        let their_auth = theirs
+            .and_then(|i| summary.sender_auth.get(i).copied())
+            .unwrap_or_default();
         Row {
+            their_address,
+            their_auth,
             id: Some(summary.id),
             participants: summary.sender.clone(),
             sender: summary.sender,
@@ -394,9 +415,10 @@ pub struct Meta {
     pub rows: u32,
 }
 
-/// The rows' format: 1 added `Row::brand_domain`. Rows kept in an older one only gain what
+/// The rows' format: 1 added `Row::brand_domain`, 2 `Row::their_address` and
+/// `Row::their_auth`. Rows kept in an older one only gain what
 /// is new when their thread changes, so `Meta::current` lists each mailbox afresh once.
-pub const ROWS: u32 = 1;
+pub const ROWS: u32 = 2;
 
 impl Meta {
     /// As the current rows' format wants it: kept in an older one, without its sync points,
@@ -1223,6 +1245,68 @@ mod tests {
         );
         let ids: Vec<_> = list.iter().map(|r| r.id.clone().unwrap()).collect();
         assert_eq!(ids, ["b"]);
+    }
+
+    /// A thread of Ana's (authenticated as `auth`) that the user answered last.
+    fn answered(id: &str, at: i64, auth: Auth) -> Summary {
+        Summary {
+            sender_address: "Ana@Example.com".into(),
+            senders: vec!["ana@example.com".into(), "me@example.com".into()],
+            sender_auth: vec![auth, Auth::Pass],
+            message_labels: vec![vec!["INBOX".into()], vec!["SENT".into()]],
+            message_count: 2,
+            ..summary(id, &["INBOX", "SENT"], at)
+        }
+    }
+
+    #[test]
+    fn a_row_names_the_latest_sender_who_is_not_the_user() {
+        let row = Row::from_summary(answered("a", 1, Auth::Pass));
+        assert_eq!(row.their_address, "ana@example.com");
+        assert_eq!(row.their_auth, Auth::Pass);
+        let row = Row::from_summary(answered("a", 1, Auth::Fail));
+        assert_eq!(row.their_auth, Auth::Fail);
+
+        // Only the user's own messages: the latest of them.
+        let mut own = answered("b", 1, Auth::Pass);
+        own.message_labels[0] = vec!["DRAFT".into()];
+        own.sender_auth = vec![Auth::Pass, Auth::Fail];
+        let row = Row::from_summary(own);
+        assert_eq!(row.their_address, "me@example.com");
+        assert_eq!(row.their_auth, Auth::Fail);
+
+        // Verdicts missing (IMAP keeps none): untrusted.
+        let mut unknown = answered("c", 1, Auth::Pass);
+        unknown.sender_auth.clear();
+        let row = Row::from_summary(unknown);
+        assert_eq!(row.their_address, "ana@example.com");
+        assert_eq!(row.their_auth, Auth::Unknown);
+        assert_eq!(
+            Row::from_summary(summary("d", &["INBOX"], 1)).their_address,
+            ""
+        );
+    }
+
+    #[test]
+    fn a_newer_copy_of_a_row_keeps_its_own_authentication() {
+        let mut cached = Row::from_summary(answered("a", 1, Auth::Pass));
+        cached.loaded = true;
+        cached.participants = "Ana, me".into();
+        // Same thread, same messages, now reported unauthenticated.
+        let fresh = Row::from_summary(answered("a", 1, Auth::Unknown));
+        let merged = merge(&[cached.clone()], vec![fresh]);
+        assert!(merged[0].loaded, "its messages are kept");
+        assert_eq!(merged[0].their_auth, Auth::Unknown);
+        assert_eq!(merged[0].their_address, "ana@example.com");
+
+        let mut list = vec![cached];
+        apply_updates(
+            &mut list,
+            vec![("a".into(), Some(answered("a", 2, Auth::Fail)))],
+            View::Inbox,
+            None,
+        );
+        assert_eq!(list[0].their_auth, Auth::Fail);
     }
 
     #[test]

@@ -1169,6 +1169,20 @@ pub struct Summary {
     pub people: Vec<Met>,
 }
 
+impl Summary {
+    /// The thread's latest message that is not the user's own (sent or a draft), else its
+    /// latest: an index into `senders` and `sender_auth`. `None` without senders.
+    pub fn theirs(&self) -> Option<usize> {
+        let own = |index: usize| {
+            self.message_labels
+                .get(index)
+                .is_some_and(|labels| labels.iter().any(|l| l == "SENT" || l == "DRAFT"))
+        };
+        let last = self.senders.len().checked_sub(1)?;
+        Some((0..=last).rev().find(|&i| !own(i)).unwrap_or(last))
+    }
+}
+
 /// The people of one message, for address suggestions (`contacts.rs`).
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Met {
