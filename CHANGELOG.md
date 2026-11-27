@@ -12,6 +12,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `gmail::SignIn::start` and `gmail::Authorization::start` take the scopes to ask for (`gmail::scopes(granted, more)`) instead of `full: bool`; `gmail::BASE_SCOPES`, `gmail::MAIL_FULL` and `gmail::scopes` are public.
 - `OutgoingFile::bytes` is an `Arc<[u8]>` (shared by the composer, its autosaves and a message being sent); `scheduled::send` takes `can_tell`, and `scheduled::Scheduled` has a new field, `out`.
 - chacha20poly1305 0.11, getrandom 0.4 and base64 0.23; the store's format on disk is unchanged.
+- `Settings` has new fields, `app` (every top-level key this build does not know, kept and written back as it was) and `unreadable_accounts`: code that builds a `Settings` field by field uses `..Settings::default()`.
 
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
@@ -21,6 +22,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `gmail::Client::granted` and `gmail::revoke`.
 - `mail::Replaced`, `mail::newest_sign_in` and `mail::still_newest`: a browser sign-in stops waiting once a newer one starts.
 - `store::is_own` (records that hold the user's own work), `store::wipe_mail` (clears the mail kept for an account and keeps its own work), `Store::save_if`, `Store::clear_mail_soon`, `store::flush` and `store::writing`; `sending::NotRecorded`; `leaving::Steps::pending`.
+- `settings::dir` (where the settings file is, for an app's own files beside it), `settings::recovery` and `settings::Recovery` (what loading had to recover from, to tell the user once).
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
@@ -37,6 +39,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - A message is sent only once the disk records it as out: a crash during the request no longer sends it again at the next launch, and one that cannot be recorded is not sent (`NotRecorded`). A scheduled message that may have reached the server (`Unsure`) is never sent again.
 - Writes of the same record are ordered across every store of the folder and a write of an older copy never lands over a newer one; records of the user's own work are flushed to the disk with their folder; clearing the mail kept here keeps unsent, scheduled, snoozed and blocked records.
 - Long headers are folded at 76 characters (never past 998), file names are written as RFC 2231 parameters, and over-long references are left out.
+- A settings file with one value this build cannot read (a newer build's choice, say) no longer loses every account: each key is read alone and one that fails takes its default, an account this build cannot read is kept and written back, and a damaged file is set aside and the last good copy (`settings.json.bak`, or a save cut off between its moves) used instead.
+- Recent searches are no longer written to `settings.json`; an older file's are still read once, for the app to move into the account's encrypted store.
 
 ## [0.1.3] - 2026-11-27
 

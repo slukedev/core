@@ -34,6 +34,10 @@ pub struct Settings {
     /// The Gmail accounts signed in on this Mac (ids and addresses; the sign-ins themselves
     /// are in the keychain).
     pub accounts: Vec<AccountRef>,
+    /// Accounts a newer build wrote that this one cannot read: kept as they are and saved
+    /// again after the others, so that running an older copy never loses them.
+    #[serde(skip)]
+    pub unreadable_accounts: Vec<serde_json::Value>,
     /// The account shown.
     pub active: String,
     /// The account that is yours by default: its profile at the bottom of the sidebar, and
@@ -50,7 +54,9 @@ pub struct Settings {
     pub sidebar_auto_hide: bool,
     /// The sidebar's width, as its right edge was dragged to (docked and floating alike).
     pub sidebar_width: f32,
-    /// The last few searches, newest first.
+    /// Searches an older version kept here, in plain text. Read once so the app can move
+    /// them into the account's encrypted store, and never written again.
+    #[serde(skip_serializing)]
     pub recent_searches: Vec<String>,
     /// When an opened thread counts as read.
     pub mark_read: MarkRead,
@@ -81,6 +87,10 @@ pub struct Settings {
     /// `zoom`, which keeps it to a step.
     #[serde(default = "full_size")]
     pub interface_zoom: u16,
+    /// Every top-level key this build does not know: an app's own preferences, or a newer
+    /// build's. Kept and written back as it was.
+    #[serde(flatten)]
+    pub app: serde_json::Map<String, serde_json::Value>,
 }
 
 /// The interface sizes on offer, in percent.
@@ -180,6 +190,7 @@ impl Default for Settings {
             dark_emails: true,
             theme: ThemeChoice::System,
             accounts: Vec::new(),
+            unreadable_accounts: Vec::new(),
             active: String::new(),
             default_account: None,
             collapsed: Vec::new(),
@@ -200,6 +211,7 @@ impl Default for Settings {
             auto_update: true,
             last_version: String::new(),
             interface_zoom: full_size(),
+            app: serde_json::Map::new(),
         }
     }
 }
@@ -351,22 +363,120 @@ impl Settings {
     }
 }
 
-fn path() -> Option<PathBuf> {
+/// Where Nimbra keeps its settings: the app's data folder (`paths`), or the Mac app's.
+/// An app keeps files of its own beside them (the Mac app's themes).
+pub fn dir() -> Option<PathBuf> {
     if let Some(dir) = crate::paths::data_dir() {
-        return Some(dir.join("settings.json"));
+        return Some(dir.to_path_buf());
     }
     let home = std::env::var_os("HOME")?;
-    Some(PathBuf::from(home).join("Library/Application Support/Nimbra/settings.json"))
+    Some(PathBuf::from(home).join("Library/Application Support/Nimbra"))
+}
+
+fn path() -> Option<PathBuf> {
+    Some(dir()?.join("settings.json"))
+}
+
+/// What loading found other than a good file, for the app to say once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Recovery {
+    /// The file was unreadable; the last good copy was used. It was set aside.
+    FromBackup,
+    /// The file and its backup were both unreadable: defaults, with the file set aside.
+    Reset,
+}
+
+static RECOVERY: OnceLock<Recovery> = OnceLock::new();
+
+/// Set when the settings had to be recovered at launch.
+pub fn recovery() -> Option<Recovery> {
+    RECOVERY.get().copied()
 }
 
 /// The saved settings, or the defaults.
 pub fn load() -> Settings {
-    let mut settings: Settings = path()
-        .and_then(|path| std::fs::read(path).ok())
-        .and_then(|bytes| serde_json::from_slice(&bytes).ok())
-        .unwrap_or_default();
+    let Some(path) = path() else {
+        return Settings::default();
+    };
+    let (mut settings, recovery) = load_from(&path);
+    if let Some(recovery) = recovery {
+        eprintln!("nimbra: settings were unreadable ({recovery:?})");
+        let _ = RECOVERY.set(recovery);
+    }
     settings.migrate();
     settings
+}
+
+fn backup_of(path: &Path) -> PathBuf {
+    path.with_extension("json.bak")
+}
+
+fn partial_of(path: &Path) -> PathBuf {
+    path.with_extension("json.partial")
+}
+
+fn parse(path: &Path) -> std::io::Result<Option<Settings>> {
+    match std::fs::read(path) {
+        Ok(bytes) => Ok(read(&bytes)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Err(error),
+        // Unreadable counts as damaged: never as "there are none".
+        Err(_) => Ok(None),
+    }
+}
+
+/// The settings in a file's bytes. A field this build cannot read (a newer build's choice,
+/// say) takes its default and the others are kept; so are the accounts it can read, and
+/// every key it does not know (`app`). `None` when the file is not settings at all, or its
+/// list of accounts is not a list.
+fn read(bytes: &[u8]) -> Option<Settings> {
+    use serde_json::Value;
+    let Ok(Value::Object(mut file)) = serde_json::from_slice(bytes) else {
+        return None;
+    };
+    let accounts = match file.remove("accounts") {
+        Some(Value::Array(accounts)) => accounts,
+        Some(_) => return None,
+        None => Vec::new(),
+    };
+    file.retain(|key, value| {
+        let alone = serde_json::Map::from_iter([(key.clone(), value.clone())]);
+        serde_json::from_value::<Settings>(Value::Object(alone)).is_ok()
+    });
+    let mut settings: Settings = serde_json::from_value(Value::Object(file)).ok()?;
+    for account in accounts {
+        match serde_json::from_value(account.clone()) {
+            Ok(known) => settings.accounts.push(known),
+            Err(_) => settings.unreadable_accounts.push(account),
+        }
+    }
+    Some(settings)
+}
+
+/// A damaged file is moved aside (never saved over) and the last good copy used instead.
+fn load_from(path: &Path) -> (Settings, Option<Recovery>) {
+    let damaged = match parse(path) {
+        Ok(Some(settings)) => return (settings, None),
+        Ok(None) => {
+            let stamp = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_secs());
+            let aside = path.with_extension(format!("json.corrupt-{stamp}"));
+            if let Err(error) = std::fs::rename(path, &aside) {
+                eprintln!("nimbra: could not set damaged settings aside: {error}");
+            }
+            true
+        }
+        Err(_) => false,
+    };
+    // A save cut off between its two moves left its new copy, complete and on disk.
+    if let Ok(Some(settings)) = parse(&partial_of(path)) {
+        return (settings, damaged.then_some(Recovery::FromBackup));
+    }
+    match parse(&backup_of(path)) {
+        Ok(Some(settings)) => (settings, damaged.then_some(Recovery::FromBackup)),
+        Ok(None) => (Settings::default(), Some(Recovery::Reset)),
+        Err(_) => (Settings::default(), damaged.then_some(Recovery::Reset)),
+    }
 }
 
 /// Saves the settings on a writer thread and returns at once. Changes that come faster than
@@ -388,7 +498,12 @@ fn writer() -> &'static Arc<Latest<Settings>> {
 }
 
 fn write(settings: &Settings) -> Result<()> {
-    let path = path().context("no home folder")?;
+    save_to(&path().context("no home folder")?, settings)
+}
+
+fn save_to(path: &Path, settings: &Settings) -> Result<()> {
+    let dir = path.parent().context("no settings folder")?;
+    std::fs::create_dir_all(dir)?;
     let mut settings = settings.clone();
     settings.signature = settings.signature.chars().take(SIGNATURE_LIMIT).collect();
     // Cleaned and cut as they were made; a file edited by hand is held to the same.
@@ -398,32 +513,34 @@ fn write(settings: &Settings) -> Result<()> {
             signature.html = crate::signature::clean(&signature.html);
         }
     }
-    write_atomically(&path, &serde_json::to_vec_pretty(&settings)?)
-}
-
-/// Written next to the file, flushed to the disk and then moved over it, so that neither a
-/// crash nor a power cut leaves half a file.
-fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = path.parent().context("no settings folder")?;
-    std::fs::create_dir_all(dir)?;
-    let partial = path.with_extension("json.partial");
-    let mut options = std::fs::OpenOptions::new();
-    options.write(true).create(true).truncate(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&partial)?;
-    #[cfg(unix)]
+    let mut json = serde_json::to_value(&settings)?;
+    if let Some(serde_json::Value::Array(accounts)) = json.get_mut("accounts") {
+        accounts.extend(settings.unreadable_accounts);
+    }
+    let json = serde_json::to_vec_pretty(&json)?;
+    // Written in full next to the file and on disk before it takes its place; the copy it
+    // replaces stays as the backup.
+    let partial = partial_of(path);
     {
-        use std::os::unix::fs::PermissionsExt;
-        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&partial)?;
+        // One left by an earlier run keeps its old permissions.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&json)?;
+        file.sync_all()?;
     }
-    file.write_all(bytes)?;
-    file.sync_all()?;
-    drop(file);
+    if path.exists() {
+        std::fs::rename(path, backup_of(path))?;
+    }
     std::fs::rename(&partial, path)?;
-    if let Ok(dir) = std::fs::File::open(dir) {
-        let _ = dir.sync_all();
-    }
+    std::fs::File::open(dir)?.sync_all()?;
     Ok(())
 }
 
@@ -677,8 +794,13 @@ mod tests {
     fn settings_are_moved_into_place_whole_and_private() {
         let dir = std::env::temp_dir().join(format!("nimbra-settings-{}", std::process::id()));
         let path = dir.join("settings.json");
-        write_atomically(&path, b"{\"signature\":\"one\"}").unwrap();
-        write_atomically(&path, b"{\"signature\":\"two\"}").unwrap();
+        for signature in ["one", "two"] {
+            let settings = Settings {
+                signature: signature.into(),
+                ..Settings::default()
+            };
+            save_to(&path, &settings).unwrap();
+        }
         let back: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(back.signature, "two");
         assert!(!path.with_extension("json.partial").exists());
@@ -831,5 +953,286 @@ mod tests {
             serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
         assert_eq!(back.accounts[1].oauth.as_deref(), Some("microsoft"));
         assert_eq!(back.accounts[0].oauth, None);
+    }
+
+    #[test]
+    fn searches_from_an_older_file_are_read_but_never_written_again() {
+        let older: Settings =
+            serde_json::from_str(r#"{"recent_searches":["invoice from bank"]}"#).unwrap();
+        assert_eq!(older.recent_searches, ["invoice from bank"]);
+        let written = serde_json::to_string(&older).unwrap();
+        assert!(!written.contains("recent_searches") && !written.contains("invoice"));
+    }
+
+    #[test]
+    fn a_file_from_when_the_eclipse_had_a_caption_still_reads_whole() {
+        let older = read(br#"{"eclipse_seen":true,"notifications":false}"#).unwrap();
+        assert!(!older.notifications);
+        assert_eq!(
+            older.app.get("eclipse_seen"),
+            Some(&serde_json::json!(true))
+        );
+    }
+
+    /// A settings file in a folder of its own, removed when dropped.
+    struct Folder(PathBuf);
+
+    impl Folder {
+        fn new(name: &str) -> Self {
+            let dir =
+                std::env::temp_dir().join(format!("nimbra-settings-{name}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            Folder(dir)
+        }
+
+        fn file(&self) -> PathBuf {
+            self.0.join("settings.json")
+        }
+
+        fn names(&self) -> Vec<String> {
+            let mut names: Vec<String> = std::fs::read_dir(&self.0)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            names.sort();
+            names
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_torn_file_loads_the_last_good_copy_and_is_kept_aside() {
+        let folder = Folder::new("torn");
+        save_to(&folder.file(), &two()).unwrap();
+        let mut newer = two();
+        newer.signature = "Newer".into();
+        save_to(&folder.file(), &newer).unwrap();
+        std::fs::write(folder.file(), b"").unwrap();
+
+        let (settings, recovery) = load_from(&folder.file());
+
+        assert_eq!(recovery, Some(Recovery::FromBackup));
+        assert_eq!(settings.accounts.len(), 2);
+        assert!(
+            folder
+                .names()
+                .iter()
+                .any(|n| n.starts_with("settings.json.corrupt-")),
+            "{:?}",
+            folder.names()
+        );
+    }
+
+    #[test]
+    fn a_damaged_file_without_a_backup_is_reported_not_silently_reset() {
+        let folder = Folder::new("reset");
+        std::fs::write(folder.file(), b"{\"accounts\": [").unwrap();
+
+        let (_, recovery) = load_from(&folder.file());
+
+        assert_eq!(recovery, Some(Recovery::Reset));
+        assert!(
+            !folder.file().exists(),
+            "the damaged file must not be saved over"
+        );
+    }
+
+    #[test]
+    fn a_save_cut_off_between_its_moves_keeps_the_newest_copy() {
+        let folder = Folder::new("between");
+        save_to(&folder.file(), &Settings::default()).unwrap();
+        let mut newer = two();
+        newer.signature = "Newest".into();
+        std::fs::write(
+            partial_of(&folder.file()),
+            serde_json::to_vec(&newer).unwrap(),
+        )
+        .unwrap();
+        std::fs::rename(folder.file(), backup_of(&folder.file())).unwrap();
+
+        let (settings, recovery) = load_from(&folder.file());
+
+        assert_eq!((settings.signature.as_str(), recovery), ("Newest", None));
+    }
+
+    /// As a newer build might write it: a theme, a mark-read choice, a field and an
+    /// account's security that this build does not know.
+    const FROM_A_NEWER_BUILD: &str = r#"{
+        "signature": "Luan",
+        "theme": "midnight",
+        "mark_read": "on_scroll",
+        "check_every": 60,
+        "future": {"x": 1},
+        "accounts": [
+            {"id": "", "email": "a@example.com"},
+            {"id": "cccccccccccc", "email": "c@example.com", "servers": {
+                "username": "c@example.com",
+                "imap": {"host": "imap.example.com", "port": 993, "security": "quic"},
+                "smtp": {"host": "smtp.example.com", "port": 465, "security": "tls"}
+            }}
+        ]
+    }"#;
+
+    #[test]
+    fn a_newer_builds_settings_keep_what_this_build_can_read() {
+        let folder = Folder::new("newer");
+        std::fs::write(folder.file(), FROM_A_NEWER_BUILD).unwrap();
+
+        let (settings, recovery) = load_from(&folder.file());
+
+        assert_eq!(recovery, None);
+        assert_eq!(settings.signature, "Luan");
+        assert_eq!(settings.check_every, 60);
+        assert_eq!(settings.theme, ThemeChoice::System);
+        assert_eq!(settings.mark_read, MarkRead::Open);
+        assert_eq!(settings.accounts.len(), 1);
+        assert_eq!(settings.accounts[0].email, "a@example.com");
+    }
+
+    #[test]
+    fn an_account_this_build_cannot_read_survives_a_save() {
+        let folder = Folder::new("unread-account");
+        std::fs::write(folder.file(), FROM_A_NEWER_BUILD).unwrap();
+        let (mut settings, _) = load_from(&folder.file());
+        settings.signature = "Changed".into();
+
+        save_to(&folder.file(), &settings).unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.file()).unwrap()).unwrap();
+        let ids: Vec<&str> = saved["accounts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|a| a["id"].as_str())
+            .collect();
+        assert_eq!(ids, ["", "cccccccccccc"]);
+        assert_eq!(saved["accounts"][1]["servers"]["imap"]["security"], "quic");
+    }
+
+    #[test]
+    fn accounts_that_are_not_a_list_count_as_damaged() {
+        let folder = Folder::new("accounts-damaged");
+        save_to(&folder.file(), &two()).unwrap();
+        save_to(&folder.file(), &two()).unwrap();
+        std::fs::write(folder.file(), br#"{"accounts": 3}"#).unwrap();
+
+        let (settings, recovery) = load_from(&folder.file());
+
+        assert_eq!(recovery, Some(Recovery::FromBackup));
+        assert_eq!(settings.accounts.len(), 2);
+    }
+
+    #[test]
+    fn no_file_yet_is_a_first_launch() {
+        let folder = Folder::new("fresh");
+        assert_eq!(load_from(&folder.file()), (Settings::default(), None));
+    }
+
+    #[test]
+    fn saving_keeps_the_previous_copy_as_the_backup() {
+        let folder = Folder::new("backup");
+        save_to(&folder.file(), &two()).unwrap();
+        save_to(&folder.file(), &Settings::default()).unwrap();
+
+        let backup: Settings =
+            serde_json::from_slice(&std::fs::read(backup_of(&folder.file())).unwrap()).unwrap();
+
+        assert_eq!(backup.accounts.len(), 2);
+        assert_eq!(folder.names(), ["settings.json", "settings.json.bak"]);
+    }
+
+    /// A file as nimbra-core 0.1.3 wrote it: its own fields only.
+    const FROM_0_1_3: &str = r#"{
+        "signature": "",
+        "signatures": [],
+        "default_signature": {},
+        "notifications": true,
+        "original_view": false,
+        "load_images": true,
+        "dark_emails": true,
+        "theme": "dark",
+        "accounts": [
+            {"id": "", "email": "a@example.com"},
+            {"id": "bbbbbbbbbbbb", "email": "b@example.com", "oauth": "microsoft",
+             "servers": {"username": "b@example.com",
+                 "imap": {"host": "outlook.office365.com", "port": 993, "security": "tls"},
+                 "smtp": {"host": "smtp.office365.com", "port": 587, "security": "starttls"}}}
+        ],
+        "active": "bbbbbbbbbbbb",
+        "default_account": null,
+        "collapsed": [],
+        "sidebar_order": {},
+        "sidebar_hidden": [],
+        "sidebar_auto_hide": false,
+        "sidebar_width": 236.0,
+        "recent_searches": [],
+        "mark_read": "delay",
+        "check_every": 30,
+        "undo_send": 6,
+        "quote_replies": true,
+        "notify_sound": true,
+        "welcomed": true,
+        "dock_badge": true,
+        "reader_text": "extralarge",
+        "usage_counts": true,
+        "auto_update": true,
+        "last_version": "0.1.6",
+        "interface_zoom": 110
+    }"#;
+
+    #[test]
+    fn a_file_from_0_1_3_loads_with_its_accounts() {
+        let settings = read(FROM_0_1_3.as_bytes()).unwrap();
+        assert_eq!(settings.accounts.len(), 2);
+        assert_eq!(settings.accounts[1].oauth.as_deref(), Some("microsoft"));
+        assert_eq!(settings.active, "bbbbbbbbbbbb");
+        assert_eq!(settings.reader_text, TextSize::ExtraLarge);
+        assert_eq!(settings.interface_zoom, 110);
+        assert!(settings.app.is_empty(), "{:?}", settings.app);
+    }
+
+    #[test]
+    fn a_key_this_build_does_not_know_is_written_back_as_it_was() {
+        let folder = Folder::new("unknown-key");
+        let theme = serde_json::json!({"light": "nebula", "dark": ["x", 1, null]});
+        let file =
+            serde_json::json!({"accounts": [], "an_apps_own": theme, "notifications": false});
+        std::fs::write(folder.file(), serde_json::to_vec(&file).unwrap()).unwrap();
+        let (settings, _) = load_from(&folder.file());
+
+        save_to(&folder.file(), &settings).unwrap();
+
+        let saved: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(folder.file()).unwrap()).unwrap();
+        assert_eq!(saved["an_apps_own"], theme);
+        assert_eq!(saved["notifications"], false);
+    }
+
+    #[test]
+    fn recent_searches_are_read_and_never_written() {
+        let folder = Folder::new("searches");
+        std::fs::write(folder.file(), br#"{"recent_searches":["payslip"]}"#).unwrap();
+        let (settings, _) = load_from(&folder.file());
+        assert_eq!(settings.recent_searches, ["payslip"]);
+
+        save_to(&folder.file(), &settings).unwrap();
+
+        let saved = std::fs::read_to_string(folder.file()).unwrap();
+        assert!(!saved.contains("recent_searches") && !saved.contains("payslip"));
+    }
+
+    #[test]
+    fn a_text_size_this_build_does_not_know_keeps_the_accounts() {
+        let file = br#"{"reader_text":"enormous","accounts":[{"id":"","email":"a@example.com"}]}"#;
+        let settings = read(file).unwrap();
+        assert_eq!(settings.reader_text, TextSize::Default);
+        assert_eq!(settings.accounts.len(), 1);
     }
 }
