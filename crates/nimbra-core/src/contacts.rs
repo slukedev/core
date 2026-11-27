@@ -314,7 +314,7 @@ impl Contacts {
 
     fn add_me(&self, address: &str) {
         let address = address.trim().to_lowercase();
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::contain::locked(&self.state);
         if !address.is_empty() && !state.me.contains(&address) {
             state.book.people.remove(&address);
             state.me.push(address);
@@ -325,12 +325,12 @@ impl Contacts {
     /// A store taken up again (the account shown again) is not read again: the book has
     /// all it had, and more. Blocking.
     fn attach(&self, store: &Arc<Store>) {
-        if self.state.lock().unwrap().store.is_some() {
-            self.state.lock().unwrap().store = Some(store.clone());
+        if crate::contain::locked(&self.state).store.is_some() {
+            crate::contain::locked(&self.state).store = Some(store.clone());
             return;
         }
         let mut saved: Book = store.load(KEY).unwrap_or_default();
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::contain::locked(&self.state);
         if state.store.is_some() {
             state.store = Some(store.clone());
             return;
@@ -356,7 +356,7 @@ impl Contacts {
     /// Forgets everyone (the mail kept on this Mac was cleared), in the store too: Settings
     /// › Privacy clears only the shown account's store, and this is every account's.
     fn forget(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::contain::locked(&self.state);
         state.book = Book::default();
         Self::save(&state);
     }
@@ -365,7 +365,7 @@ impl Contacts {
         if mets.is_empty() {
             return;
         }
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::contain::locked(&self.state);
         let State { book, me, .. } = &mut *state;
         let mut changed = false;
         for met in mets {
@@ -381,7 +381,7 @@ impl Contacts {
     /// their scores.
     pub fn suggest(&self, token: &str) -> Vec<(Person, f64)> {
         let now = now_ms();
-        let state = self.state.lock().unwrap();
+        let state = crate::contain::locked(&self.state);
         let mut found: Vec<(Person, f64)> = state
             .book
             .people
@@ -414,7 +414,7 @@ impl Contacts {
     /// thread, and paced by the caller (`SCAN_PAUSE`).
     pub fn scan_step(&self, client: &Client) -> Result<bool> {
         let (sent, page) = {
-            let state = self.state.lock().unwrap();
+            let state = crate::contain::locked(&self.state);
             if state.store.is_none() {
                 return Ok(false);
             }
@@ -428,7 +428,7 @@ impl Contacts {
             }
         };
         let (mets, next) = client.people_page(sent, page.as_deref())?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = crate::contain::locked(&self.state);
         let State { book, me, .. } = &mut *state;
         for met in &mets {
             book.learn(met, me);

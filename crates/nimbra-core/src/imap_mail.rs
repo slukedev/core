@@ -39,6 +39,7 @@ use anyhow::{Context as _, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::contain::locked;
 use crate::mail::{
     Change, Changes, Draft, HistoryExpired, Label, MayHaveArrived, Message, Met, Offline, Outgoing,
     OutgoingFile, Person, Provider, SignedOut, Summary, View,
@@ -338,22 +339,22 @@ struct Watching {
 
 impl Watch {
     fn announce(&self) {
-        self.state.lock().unwrap().announced += 1;
+        locked(&self.state).announced += 1;
         self.wake.notify_all();
     }
 
     fn stopped(&self) -> bool {
-        self.state.lock().unwrap().stop
+        locked(&self.state).stop
     }
 
     fn give_up(&self) {
-        self.state.lock().unwrap().off = true;
+        locked(&self.state).off = true;
         self.wake.notify_all();
     }
 
     /// Ends the thread: a read it is blocked in returns at once, as the socket is shut.
     fn stop(&self) {
-        let mut state = self.state.lock().unwrap();
+        let mut state = locked(&self.state);
         state.stop = true;
         if let Some(socket) = state.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
@@ -364,7 +365,7 @@ impl Watch {
 
     /// Waits for `wait`, or less if stopped meanwhile. False when stopped.
     fn pause(&self, wait: Duration) -> bool {
-        let state = self.state.lock().unwrap();
+        let state = locked(&self.state);
         let (state, _) = self
             .wake
             .wait_timeout_while(state, wait, |s| !s.stop)
@@ -405,7 +406,7 @@ impl Client {
         again: bool,
         mut work: impl FnMut(&mut Connection) -> Result<R>,
     ) -> Result<R> {
-        let mut slot = self.connection.lock().unwrap();
+        let mut slot = locked(&self.connection);
         for attempt in 0..2 {
             if slot.is_none() {
                 *slot = Some(self.open()?);
@@ -415,7 +416,7 @@ impl Client {
                 Ok(value) => return Ok(value),
                 Err(error) if broken(&error) => {
                     *slot = None;
-                    *self.folders.lock().unwrap() = None;
+                    *locked(&self.folders) = None;
                     if attempt == 0 && again {
                         continue;
                     }
@@ -465,7 +466,7 @@ impl Client {
             // mod-sequences say it anyway; a refusal leaves the feed asking for all flags.
             let _ = session.run_command_and_check_ok("ENABLE CONDSTORE");
         }
-        self.watch.state.lock().unwrap().can_idle = Some(idle);
+        locked(&self.watch.state).can_idle = Some(idle);
         Ok(Connection {
             session,
             abilities,
@@ -476,7 +477,7 @@ impl Client {
     /// The folders and what each is for. Special-use attributes first; names when the
     /// server has none (Sent, Sent Items, Deleted Messages…).
     fn folders(&self, connection: &mut Connection) -> Result<Vec<Folder>> {
-        if let Some(folders) = self.folders.lock().unwrap().clone() {
+        if let Some(folders) = locked(&self.folders).clone() {
             return Ok(folders);
         }
         let names = connection.session.list(Some(""), Some("*"))?;
@@ -532,7 +533,7 @@ impl Client {
                 },
             );
         }
-        *self.folders.lock().unwrap() = Some(folders.clone());
+        *locked(&self.folders) = Some(folders.clone());
         Ok(folders)
     }
 
@@ -549,7 +550,7 @@ impl Client {
             return Ok(folder);
         }
         let _ = connection.session.create("Archive");
-        *self.folders.lock().unwrap() = None;
+        *locked(&self.folders) = None;
         self.folder(connection, Role::Archive)?
             .ok_or_else(|| anyhow!("There is no Archive folder, and one could not be made."))
     }
@@ -592,7 +593,7 @@ impl Client {
             .unwrap_or_default();
         let fresh = known.uid_validity != validity || known.uid_next == 0;
         if !fresh && unchanged(&known, now) {
-            if let Some(known) = self.state.lock().unwrap().folders.get_mut(&folder.name) {
+            if let Some(known) = locked(&self.state).folders.get_mut(&folder.name) {
                 known.synced = Some(Instant::now());
             }
             return Ok(());
@@ -659,7 +660,7 @@ impl Client {
         known.exists = Some(now.exists);
         known.mod_seq = now.mod_seq;
         known.synced = Some(Instant::now());
-        let mut state = self.state.lock().unwrap();
+        let mut state = locked(&self.state);
         state.folders.insert(folder.name.clone(), known);
         let mut noted = HashSet::new();
         for (thread, arrival) in touched {
@@ -693,7 +694,7 @@ impl Client {
             known.oldest = *first;
         }
         let rows = self.fetch_rows(connection, &folder.name, &uids)?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = locked(&self.state);
         for (uid, entry) in rows {
             known.messages.insert(uid, entry);
         }
@@ -838,7 +839,7 @@ impl Client {
 
     /// Threads from the index, as list rows, newest first.
     fn rows(&self, folders: &[Folder], recipient: bool) -> Vec<Summary> {
-        let state = self.state.lock().unwrap();
+        let state = locked(&self.state);
         // Every copy of every message, by thread.
         let mut threads: HashMap<&str, Vec<(&Folder, &Entry)>> = HashMap::new();
         for folder in folders {
@@ -866,7 +867,7 @@ impl Client {
         thread: &str,
     ) -> Result<Vec<(Folder, u32, Entry)>> {
         let folders = self.folders(connection)?;
-        let state = self.state.lock().unwrap();
+        let state = locked(&self.state);
         let mut copies = Vec::new();
         for folder in folders {
             if let Some(known) = state.folders.get(&folder.name) {
@@ -882,11 +883,11 @@ impl Client {
 
     /// Saves the index, unless the store is not open yet.
     fn save(&self) {
-        let Some(store) = self.store.lock().unwrap().clone() else {
+        let Some(store) = locked(&self.store).clone() else {
             return;
         };
         let taken = store.snapshot();
-        let state = self.state.lock().unwrap();
+        let state = locked(&self.state);
         if store.save_newest(INDEX, &*state, taken).is_err() {
             eprintln!("nimbra: could not save the mail index");
         }
@@ -975,7 +976,7 @@ impl Client {
             found.sort_unstable();
             let found = &found[found.len().saturating_sub(200)..];
             let missing: Vec<u32> = {
-                let state = self.state.lock().unwrap();
+                let state = locked(&self.state);
                 let known = state.folders.get(&folder.name);
                 found
                     .iter()
@@ -984,7 +985,7 @@ impl Client {
                     .collect()
             };
             let rows = self.fetch_rows(connection, &folder.name, &missing)?;
-            let mut state = self.state.lock().unwrap();
+            let mut state = locked(&self.state);
             let known = state.folders.entry(folder.name.clone()).or_default();
             for (uid, entry) in rows {
                 known.messages.insert(uid, entry);
@@ -1164,7 +1165,7 @@ impl Client {
             }
             Ok(())
         })?;
-        self.state.lock().unwrap().note(thread, false);
+        locked(&self.state).note(thread, false);
         self.save();
         Ok(())
     }
@@ -1173,7 +1174,7 @@ impl Client {
 
     /// A message's raw content, from memory or the server.
     fn raw(&self, key: &str) -> Result<Arc<Vec<u8>>> {
-        if let Some((_, raw)) = self.raw.lock().unwrap().iter().find(|(k, _)| k == key) {
+        if let Some((_, raw)) = locked(&self.raw).iter().find(|(k, _)| k == key) {
             return Ok(raw.clone());
         }
         let (folder, validity, uid) = parse_key(key)?;
@@ -1201,7 +1202,7 @@ impl Client {
                 })
         })?;
         let raw = Arc::new(raw);
-        keep_raw(&mut self.raw.lock().unwrap(), key, raw.clone());
+        keep_raw(&mut locked(&self.raw), key, raw.clone());
         Ok(raw)
     }
 
@@ -1329,7 +1330,7 @@ impl Client {
             let folders = self.folders(connection)?;
             for folder in folders {
                 let (indexed, due) = {
-                    let state = self.state.lock().unwrap();
+                    let state = locked(&self.state);
                     match state.folders.get(&folder.name) {
                         Some(known) => (
                             true,
@@ -1354,10 +1355,7 @@ impl Provider for Client {
             self.folders(connection)?;
             Ok(())
         })?;
-        Ok((
-            self.email.clone(),
-            self.state.lock().unwrap().seq.to_string(),
-        ))
+        Ok((self.email.clone(), locked(&self.state).seq.to_string()))
     }
 
     fn writes(&self) -> u64 {
@@ -1365,31 +1363,31 @@ impl Provider for Client {
     }
 
     fn forget_rows(&self) {
-        *self.state.lock().unwrap() = State::default();
-        self.raw.lock().unwrap().clear();
+        *locked(&self.state) = State::default();
+        locked(&self.raw).clear();
     }
 
     fn keep_rows_in(&self, store: &Arc<Store>) {
         if let Some(saved) = store.load::<State>(INDEX) {
-            let mut state = self.state.lock().unwrap();
+            let mut state = locked(&self.state);
             if state.folders.is_empty() {
                 *state = saved;
             }
         }
-        *self.store.lock().unwrap() = Some(store.clone());
+        *locked(&self.store) = Some(store.clone());
     }
 
     fn history(&self, start: &str) -> Result<Changes> {
         let start: u64 = start.parse().map_err(|_| anyhow!(HistoryExpired))?;
         {
-            let state = self.state.lock().unwrap();
+            let state = locked(&self.state);
             if start < state.floor() || start > state.seq {
                 return Err(HistoryExpired.into());
             }
         }
         self.sync_watched(false)?;
         self.save();
-        let state = self.state.lock().unwrap();
+        let state = locked(&self.state);
         let mut changes = Changes {
             latest: state.seq.to_string(),
             ..Default::default()
@@ -1411,7 +1409,7 @@ impl Provider for Client {
     /// Starts the IDLE thread the first time, where the server can IDLE (as the main
     /// connection found: before it is open, nothing is known and this returns at once).
     fn wait_for_change(&self, timeout: Duration) -> bool {
-        let mut state = self.watch.state.lock().unwrap();
+        let mut state = locked(&self.watch.state);
         if state.can_idle != Some(true) || state.off || state.stop {
             return false;
         }
@@ -1816,7 +1814,7 @@ impl Provider for Client {
 
     fn labels(&self) -> Result<Vec<Label>> {
         let folders = self.with(true, |connection| {
-            *self.folders.lock().unwrap() = None;
+            *locked(&self.folders) = None;
             self.folders(connection)
         })?;
         let mut labels: Vec<Label> = folders
@@ -1839,7 +1837,7 @@ impl Provider for Client {
         let encoded = encode_utf7(name);
         self.with(false, |connection| {
             connection.session.create(&encoded)?;
-            *self.folders.lock().unwrap() = None;
+            *locked(&self.folders) = None;
             Ok(())
         })?;
         Ok(Label {
@@ -1858,10 +1856,10 @@ impl Provider for Client {
         self.with(false, |connection| {
             connection.selected = None;
             connection.session.rename(&from, &to)?;
-            *self.folders.lock().unwrap() = None;
+            *locked(&self.folders) = None;
             Ok(())
         })?;
-        let mut state = self.state.lock().unwrap();
+        let mut state = locked(&self.state);
         if let Some(known) = state.folders.remove(&from) {
             state.folders.insert(to, known);
         }
@@ -1889,10 +1887,10 @@ impl Provider for Client {
                 connection.selected = None;
             }
             connection.session.delete(&folder)?;
-            *self.folders.lock().unwrap() = None;
+            *locked(&self.folders) = None;
             Ok(())
         })?;
-        self.state.lock().unwrap().folders.remove(&folder);
+        locked(&self.state).folders.remove(&folder);
         self.save();
         Ok(())
     }
@@ -2157,7 +2155,7 @@ fn idle_session(
     let secret = credential.secret()?;
     let stream = secure_stream(servers)?;
     {
-        let mut state = watch.state.lock().unwrap();
+        let mut state = locked(&watch.state);
         let socket = stream.sock.try_clone()?;
         if state.stop {
             return Ok(Ended::Stopped);
@@ -2753,7 +2751,7 @@ mod tests {
 
     impl Write for Scripted {
         fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-            self.sent.lock().unwrap().extend_from_slice(buf);
+            locked(&self.sent).extend_from_slice(buf);
             Ok(buf.len())
         }
         fn flush(&mut self) -> std::io::Result<()> {
@@ -3006,7 +3004,7 @@ mod tests {
         // Not signed in yet, or no IDLE: returns at once.
         assert!(!client.wait_for_change(Duration::from_secs(5)));
         {
-            let mut state = watch.state.lock().unwrap();
+            let mut state = locked(&watch.state);
             state.can_idle = Some(true);
             // As if the thread were running (none is started in a unit test).
             state.started = true;
@@ -3549,7 +3547,7 @@ mod live {
         };
         let at = c.history(&start).unwrap().latest;
         {
-            let state = c.state.lock().unwrap();
+            let state = locked(&c.state);
             let inbox = &state.folders["INBOX"];
             assert!(inbox.mod_seq.is_some(), "Dovecot has CONDSTORE");
             assert_eq!(inbox.exists, Some(3));
@@ -3560,7 +3558,7 @@ mod live {
 
         // Read elsewhere: found by CHANGEDSINCE.
         let uid_of = |subject: &str| {
-            let state = c.state.lock().unwrap();
+            let state = locked(&c.state);
             let thread = id(subject);
             *state.folders["INBOX"]
                 .messages

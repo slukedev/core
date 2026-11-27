@@ -29,9 +29,12 @@ pub mod bimi;
 pub mod blocking;
 pub mod composing;
 pub mod contacts;
+pub mod contain;
 pub mod discover;
 pub mod dns;
 pub mod gmail;
+#[cfg(any(test, feature = "test-support"))]
+pub mod hostile;
 pub mod imap_mail;
 pub mod leaving;
 pub mod listing;

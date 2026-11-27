@@ -31,6 +31,7 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 
+use crate::contain::locked;
 use crate::gmail::{oauth_setting, pkce_challenge, random_token, respond, respond_page};
 use crate::mail::{Offline, SignedOut, is_account_id, is_address, sanitize};
 use crate::servers::{Security, Server, Servers};
@@ -261,11 +262,11 @@ impl Tokens {
     fn remember(&self, access_token: &str, expires_in: u64) {
         // Renewed a minute early so a token never runs out mid-command.
         let expiry = SystemTime::now() + Duration::from_secs(expires_in.saturating_sub(60));
-        *self.access.lock().unwrap() = Some((access_token.to_string(), expiry));
+        *locked(&self.access) = Some((access_token.to_string(), expiry));
     }
 
     fn cached(&self) -> Option<String> {
-        let access = self.access.lock().unwrap();
+        let access = locked(&self.access);
         let (token, expiry) = access.as_ref()?;
         (SystemTime::now() < *expiry).then(|| token.clone())
     }
@@ -288,7 +289,7 @@ impl Tokens {
         if let Some(token) = self.cached() {
             return Ok(token);
         }
-        let mut refresh = self.refresh.lock().unwrap();
+        let mut refresh = locked(&self.refresh);
         // Renewed by another connection while this one waited.
         if let Some(token) = self.cached() {
             return Ok(token);
@@ -322,7 +323,7 @@ impl Tokens {
     /// Drops an access token a server refused, unless another thread has put a newer one in
     /// its place, so the next one asked for is new.
     pub fn forget_access(&self, refused: &str) {
-        let mut access = self.access.lock().unwrap();
+        let mut access = locked(&self.access);
         if access.as_ref().is_some_and(|(token, _)| token == refused) {
             *access = None;
         }
@@ -330,13 +331,13 @@ impl Tokens {
 
     /// The same sign-in as `account`'s: its refresh token saved in the keychain for it.
     pub fn saved_as(&self, account: &str) -> Result<Tokens> {
-        let refresh = self.refresh.lock().unwrap().clone();
+        let refresh = locked(&self.refresh).clone();
         store_refresh_token(account, &refresh)?;
         Ok(Tokens {
             config: self.config.clone(),
             account: account.to_string(),
             refresh: Mutex::new(refresh),
-            access: Mutex::new(self.access.lock().unwrap().clone()),
+            access: Mutex::new(locked(&self.access).clone()),
         })
     }
 }

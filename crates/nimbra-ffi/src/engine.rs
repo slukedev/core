@@ -9,7 +9,7 @@
 //! and deliver a message once its undo time is over.
 
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use nimbra_core::imap_mail::Credential;
@@ -24,9 +24,7 @@ use crate::error::{NimbraError, Result};
 use crate::secrets::{self, SecretStore};
 use crate::types::*;
 
-pub(crate) fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
+pub(crate) use nimbra_core::contain::locked;
 
 pub(crate) fn now_ms() -> i64 {
     SystemTime::now()

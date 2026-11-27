@@ -4,19 +4,16 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex};
 
 use anyhow::{Result, anyhow};
 
+use crate::contain::locked;
 use crate::mail::{
     Change, Changes, Draft, HistoryExpired, Label, Message, Offline, Outgoing, Person, Provider,
     Summary, View,
 };
 use crate::store::Store;
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// The change feed point that is too old (`HistoryExpired`).
 pub const EXPIRED: &str = "expired";

@@ -458,7 +458,7 @@ impl<T: Send + 'static> Latest<T> {
     }
 
     fn lock(&self) -> MutexGuard<'_, Waiting<T>> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
+        crate::contain::locked(&self.state)
     }
 
     fn put(self: &Arc<Self>, value: T) {

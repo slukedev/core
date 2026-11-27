@@ -4,6 +4,12 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ## [Unreleased]
 
+### Added
+- `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
+
+### Fixed
+- A panic while a lock was held no longer makes every later use of that lock panic too (contacts, IMAP and Microsoft connections, the settings writer): what the locks guard stays usable.
+
 ## [0.1.3] - 2026-11-27
 
 ### Breaking

@@ -1,17 +1,14 @@
 //! What is still on its way to the server, and what quitting does about it: wait a while,
 //! and have on disk whatever might not make it. Changes to one thread go in order (`Steps`).
 
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError, mpsc};
+use std::sync::{Arc, Condvar, Mutex, PoisonError, mpsc};
 use std::time::Instant;
 
+use crate::contain::locked;
 use crate::mail;
 use crate::scheduled::{self, Scheduled};
 use crate::sending::{self, Job};
 use crate::store::Store;
-
-fn locked<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
-    mutex.lock().unwrap_or_else(PoisonError::into_inner)
-}
 
 /// Counts work that quitting waits for.
 #[derive(Clone, Default)]

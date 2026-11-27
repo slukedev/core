@@ -24,6 +24,7 @@ use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use crate::contain::locked;
 use crate::mail::*;
 use crate::store::Store;
 
@@ -503,7 +504,7 @@ impl Client {
     fn remember(&self, access_token: String, expires_in: u64) {
         // Refresh a minute early so a token never expires mid-request.
         let expiry = SystemTime::now() + Duration::from_secs(expires_in.saturating_sub(60));
-        *self.access.lock().unwrap() = Some((access_token, expiry));
+        *locked(&self.access) = Some((access_token, expiry));
     }
 
     /// The account's Google profile photo, downloaded (about 128 px). It is only ever
@@ -547,7 +548,7 @@ impl Client {
     }
 
     fn access_token(&self) -> Result<String> {
-        if let Some((token, expiry)) = self.access.lock().unwrap().as_ref()
+        if let Some((token, expiry)) = locked(&self.access).as_ref()
             && SystemTime::now() < *expiry
         {
             return Ok(token.clone());
@@ -601,7 +602,7 @@ impl Client {
 
     /// Drops `refused`, unless another thread has put a newer token in its place.
     fn forget_access(&self, refused: &str) {
-        let mut access = self.access.lock().unwrap();
+        let mut access = locked(&self.access);
         if access.as_ref().is_some_and(|(token, _)| token == refused) {
             *access = None;
         }
@@ -703,24 +704,24 @@ impl Client {
 
     /// Forgets the list rows kept in memory.
     pub fn forget_rows(&self) {
-        self.rows.lock().unwrap().clear();
+        locked(&self.rows).clear();
     }
 
     /// Takes up the rows kept in the account's store, and keeps them there from now on.
     /// Blocking.
     pub fn keep_rows_in(&self, store: &Arc<Store>) {
         let kept: Vec<KeptRow> = store.load(ROWS).unwrap_or_default();
-        let mut rows = self.rows.lock().unwrap();
+        let mut rows = locked(&self.rows);
         for (id, recipient, version, row) in kept {
             rows.entry((id, recipient)).or_insert((version, row));
         }
-        *self.rows_kept_in.lock().unwrap() = Some(store.clone());
+        *locked(&self.rows_kept_in) = Some(store.clone());
     }
 
     /// Saves the newest rows. Blocking.
     fn save_rows(&self) {
         const KEPT_ROWS: usize = 600;
-        let Some(store) = self.rows_kept_in.lock().unwrap().clone() else {
+        let Some(store) = locked(&self.rows_kept_in).clone() else {
             return;
         };
         let taken = store.snapshot();
@@ -754,7 +755,7 @@ impl Client {
         };
         let version = version.as_str();
         if !version.is_empty()
-            && let Some((kept, row)) = self.rows.lock().unwrap().get(&key)
+            && let Some((kept, row)) = locked(&self.rows).get(&key)
             && kept == version
             // Kept before rows knew their senders (blocked senders need them).
             && row.senders.len() == row.message_count
@@ -763,7 +764,7 @@ impl Client {
         }
         let row = self.summary(id, recipient)?;
         if !version.is_empty() {
-            let mut rows = self.rows.lock().unwrap();
+            let mut rows = locked(&self.rows);
             if rows.len() >= MOST_ROWS {
                 rows.clear();
             }
