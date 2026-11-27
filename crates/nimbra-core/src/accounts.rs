@@ -126,6 +126,7 @@ mod tests {
             email: email.into(),
             servers: None,
             oauth: None,
+            contact_pictures: false,
             granted: Vec::new(),
         }
     }

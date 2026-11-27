@@ -1378,6 +1378,13 @@ impl Provider for Client {
         Ok((self.email.clone(), locked(&self.state).seq.to_string()))
     }
 
+    fn contacts_get(&self, url: &str) -> Result<crate::contacts::account::Reply> {
+        match &self.credential {
+            Credential::Microsoft(tokens) => crate::contacts::account::graph_get(tokens, url),
+            Credential::Password(_) => anyhow::bail!("this account has no contacts to read"),
+        }
+    }
+
     fn writes(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
     }

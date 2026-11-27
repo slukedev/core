@@ -6,6 +6,11 @@
 //!
 //! Learning is idempotent: a person keeps the times of the messages they were seen in, not
 //! a count, so the same list row listed again changes nothing (and saves nothing).
+//!
+//! The user's address books (Contacts on a Mac, the mail account's own contacts through
+//! [`account`]) join the suggestions through [`Contacts::set_people`].
+
+pub mod account;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -38,6 +43,17 @@ pub const SHOWN: usize = 5;
 const NAME_MOST: usize = 120;
 
 const DAY_MS: f64 = 86_400_000.0;
+/// What being in an address book adds to a person's score: about a message seen this week,
+/// so the people written to come first.
+const IN_A_BOOK: f64 = 0.5;
+
+/// One person in an address book.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Contact {
+    pub name: String,
+    /// Bare, lowercased.
+    pub addresses: Vec<String>,
+}
 
 /// Everything kept of one account.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -290,6 +306,9 @@ struct State {
     store: Option<Arc<Store>>,
     /// The account's own addresses, lowercase.
     me: Vec<String>,
+    /// The address books' people, by lowercase address: their names. In memory only, as
+    /// the books are read again at each launch.
+    in_books: HashMap<String, String>,
 }
 
 /// What one account's connection knows of the people it writes with. Shared by the
@@ -377,12 +396,29 @@ impl Contacts {
         }
     }
 
+    /// The people of the user's address books, every source that is turned on: suggested by
+    /// name or by any of their addresses, after the people written to, and lending their
+    /// names. Replaces the books given before.
+    pub fn set_people(&self, books: &[Contact]) {
+        let mut in_books = HashMap::new();
+        for contact in books {
+            for address in &contact.addresses {
+                let address = address.trim().to_lowercase();
+                if mail::is_address(&address) {
+                    let name = clean_name(&contact.name, &address);
+                    in_books.insert(address, name);
+                }
+            }
+        }
+        crate::contain::locked(&self.state).in_books = in_books;
+    }
+
     /// The people who match what is being typed (`token`, lowercase), best first, with
     /// their scores.
     pub fn suggest(&self, token: &str) -> Vec<(Person, f64)> {
         let now = now_ms();
         let state = crate::contain::locked(&self.state);
-        let mut found: Vec<(Person, f64)> = state
+        let mut found: HashMap<&str, (Person, f64)> = state
             .book
             .people
             .iter()
@@ -391,16 +427,34 @@ impl Contacts {
                     name: known.name.clone(),
                     address: address.clone(),
                 };
-                (person, known)
+                (address.as_str(), person, known)
             })
-            .filter(|(person, known)| {
+            .filter(|(_, person, known)| {
                 matches(person, token) && (!known.sent.is_empty() || !automated(&person.address))
             })
-            .map(|(person, known)| {
-                let score = known.score(now);
-                (person, score)
-            })
+            .map(|(address, person, known)| (address, (person, known.score(now))))
             .collect();
+        for (address, name) in &state.in_books {
+            if state.me.contains(address) {
+                continue;
+            }
+            let person = Person {
+                name: name.clone(),
+                address: address.clone(),
+            };
+            let learnt = found.get(address.as_str()).map(|(learnt, _)| learnt);
+            if !matches(&person, token) && !learnt.is_some_and(|learnt| matches(learnt, token)) {
+                continue;
+            }
+            let entry = found
+                .entry(address.as_str())
+                .or_insert_with(|| (person.clone(), 0.0));
+            entry.1 += IN_A_BOOK;
+            if !name.is_empty() {
+                entry.0.name = name.clone();
+            }
+        }
+        let mut found: Vec<(Person, f64)> = found.into_values().collect();
         found.sort_by(|a, b| {
             b.1.total_cmp(&a.1)
                 .then_with(|| a.0.address.cmp(&b.0.address))
@@ -1259,5 +1313,51 @@ mod tests {
             addresses(&contacts_of(&*again).suggest("ana")),
             ["ana@example.com"]
         );
+    }
+
+    fn contact(name: &str, addresses: &[&str]) -> Contact {
+        Contact {
+            name: name.into(),
+            addresses: addresses.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn a_contact_never_written_to_is_suggested_by_name_and_every_address() {
+        let contacts = Contacts::new("me@example.com");
+        contacts.set_people(&[contact(
+            "Mira Kovac",
+            &["mira@northwind.studio", "Mira.Kovac@Example.com"],
+        )]);
+        let suggested = contacts.suggest("kov");
+        let mut found = addresses(&suggested);
+        found.sort_unstable();
+        assert_eq!(found, ["mira.kovac@example.com", "mira@northwind.studio"]);
+    }
+
+    #[test]
+    fn people_written_to_come_before_contacts_and_take_the_contacts_name() {
+        let contacts = Contacts::new("me@example.com");
+        let now = now_ms();
+        contacts.learn(&[met(me(), &[person("", "priya@example.com")], now, true)]);
+        contacts.set_people(&[
+            contact("Priya Natarajan", &["priya@example.com"]),
+            contact("Priscilla", &["pri@example.org"]),
+        ]);
+        let found = contacts.suggest("pri");
+        assert_eq!(addresses(&found), ["priya@example.com", "pri@example.org"]);
+        assert_eq!(found[0].0.name, "Priya Natarajan");
+    }
+
+    #[test]
+    fn the_users_own_address_and_a_replaced_book_are_never_suggested() {
+        let contacts = Contacts::new("me@example.com");
+        contacts.set_people(&[
+            contact("Me", &["me@example.com"]),
+            contact("Jonah", &["jonah@example.com"]),
+        ]);
+        assert!(contacts.suggest("me").is_empty());
+        contacts.set_people(&[]);
+        assert!(contacts.suggest("jonah").is_empty());
     }
 }

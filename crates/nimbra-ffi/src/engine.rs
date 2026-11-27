@@ -254,6 +254,7 @@ impl Engine {
             email,
             servers: None,
             oauth: None,
+            contact_pictures: false,
             granted: Vec::new(),
         })
     }
@@ -340,6 +341,7 @@ impl Engine {
             email,
             servers: Some(servers),
             oauth: Some(microsoft::PROVIDER.to_string()),
+            contact_pictures: false,
             granted: Vec::new(),
         })
     }
@@ -386,6 +388,7 @@ impl Engine {
             email,
             servers: Some(servers),
             oauth: None,
+            contact_pictures: false,
             granted: Vec::new(),
         })
     }
@@ -1260,6 +1263,7 @@ mod tests {
                     email: email.to_string(),
                     servers: None,
                     oauth: None,
+                    contact_pictures: false,
                     granted: Vec::new(),
                 });
                 Ok(())
@@ -1610,6 +1614,7 @@ mod tests {
                     email: "pw@example.com".into(),
                     servers: Some(servers),
                     oauth: None,
+                    contact_pictures: false,
                     granted: Vec::new(),
                 });
                 Ok(())

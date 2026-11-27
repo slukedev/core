@@ -15,6 +15,7 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `Settings` has new fields, `app` (every top-level key this build does not know, kept and written back as it was) and `unreadable_accounts`: code that builds a `Settings` field by field uses `..Settings::default()`.
 - `AccountRef` has a new field, `granted`: code that builds one field by field sets it too (`Vec::new()`). `Provider` has a new method with a default, `granted`.
 - `mail::Message` has a new field, `auth`, `mail::Summary` a new field, `sender_auth`, and `listing::Header` a new field, `auth`: code that builds them field by field sets them too (`Auth::Unknown`, `Vec::new()`).
+- `AccountRef` has a new field, `contact_pictures`: code that builds one field by field sets it too (`false`). `Provider` has a new method with a default, `contacts_get`.
 
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
@@ -28,6 +29,8 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - `accounts::sign_out`: what signing out on purpose does, `forget_secrets_and_mail` and then revoking the Google sign-in. `AccountRef::granted`: the scopes the last Google sign-in was granted, so the next one asks for all of them again.
 - `authentication`: whether a message is from the domain in its From line (`Auth::Pass`, `Fail`, `Unknown`), from the topmost `Authentication-Results` of a server known to write its own there (`Trusted::Google`, `mx.google.com`); `authentication::dmarc_domain` for brand logos. Gmail messages and rows carry it (`Message::auth`, `Summary::sender_auth`, `Header::auth`).
 - `bimi::kept(store, domain)`: a domain's logo from the store only, with no lookup, for a message being read.
+- `contacts::account`: the mail account's own contacts, Google's (People API: contacts and "Other contacts", with sync tokens) and Microsoft's (Outlook contacts through Graph), synced into the account's store at most daily (`Index`, `sync_google`, `sync_microsoft`, `graph_get`), with photo links for the people shown. `Provider::contacts_get`, `gmail::Client::contacts_get`, `microsoft::Tokens::graph_access_token` and `microsoft::SignIn::start_with` (consent for Graph's contacts, `GRAPH_CONTACTS`). `AccountRef::contact_pictures`: the user turned the account's contacts on.
+- `contacts::Contact` and `Contacts::set_people`: the people of the user's address books join the suggestions, after the people written to, lending their names.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.

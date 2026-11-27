@@ -1313,6 +1313,11 @@ pub trait Provider: Send + Sync {
     fn granted(&self) -> Vec<String> {
         Vec::new()
     }
+    /// A GET with the account's sign-in to its provider's contacts API (Google's People API,
+    /// Microsoft Graph), and nowhere else. Blocking.
+    fn contacts_get(&self, _url: &str) -> Result<crate::contacts::account::Reply> {
+        anyhow::bail!("this account has no contacts to read")
+    }
     /// Changes asked for so far, so that what was listed before one is known to be old.
     fn writes(&self) -> u64;
     /// Forgets the list rows kept in memory.

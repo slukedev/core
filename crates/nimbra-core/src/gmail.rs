@@ -795,6 +795,27 @@ impl Client {
         locked(&self.granted).clone()
     }
 
+    /// A GET to the People API with this sign-in (contacts for pictures and suggestions).
+    pub fn contacts_get(&self, url: &str) -> Result<crate::contacts::account::Reply> {
+        use crate::contacts::account::{PAGE_LIMIT, Reply};
+        let parsed = url::Url::parse(url)?;
+        if parsed.scheme() != "https" || parsed.host_str() != Some("people.googleapis.com") {
+            bail!("only Google's contacts are asked with this sign-in");
+        }
+        let call = Call::get(url).timeout(HTTP_TIMEOUT);
+        let response = match self.authorized(&call, Payload::None)? {
+            Outcome::Answered(response) | Outcome::Refused(_, response) => response,
+            Outcome::Failed(_) => return Err(Offline.into()),
+        };
+        let status = response.status().as_u16();
+        let Some(body) = crate::net::read_capped(response.into_body().into_reader(), PAGE_LIMIT)
+            .map_err(|_| anyhow::Error::from(Offline))?
+        else {
+            bail!("Google's contacts page is too large");
+        };
+        Ok(Reply { status, body })
+    }
+
     fn remember(&self, access_token: String, expires_in: u64) {
         // Refresh a minute early so a token never expires mid-request.
         let expiry = SystemTime::now() + Duration::from_secs(expires_in.saturating_sub(60));
@@ -1971,6 +1992,9 @@ impl Provider for Client {
     fn granted(&self) -> Vec<String> {
         Client::granted(self)
     }
+    fn contacts_get(&self, url: &str) -> Result<crate::contacts::account::Reply> {
+        Client::contacts_get(self, url)
+    }
     fn writes(&self) -> u64 {
         Client::writes(self)
     }
@@ -2062,6 +2086,9 @@ impl Provider for Client {
     }
     fn counts(&self, label_ids: &[String]) -> HashMap<String, (u32, u32)> {
         Client::counts(self, label_ids)
+    }
+    fn inbox_threads(&self) -> Option<u32> {
+        Client::inbox_threads(self)
     }
 }
 

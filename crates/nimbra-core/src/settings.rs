@@ -168,6 +168,9 @@ pub struct AccountRef {
     /// "microsoft" (its sign-in is in the keychain). None for a password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<String>,
+    /// Pictures and addresses from the account's own contacts (needs its own consent).
+    #[serde(default)]
+    pub contact_pictures: bool,
     /// The scopes the last sign-in was granted, so the next one asks for all of them again
     /// (installed apps get no incremental consent: a sign-in has what it asks for).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -654,6 +657,7 @@ mod tests {
             email: format!("{id}@example.com"),
             servers: None,
             oauth: None,
+            contact_pictures: false,
             granted: Vec::new(),
         };
         Settings {
@@ -843,6 +847,7 @@ mod tests {
                     email: "a@example.com".into(),
                     servers: None,
                     oauth: None,
+                    contact_pictures: false,
                     granted: Vec::new(),
                 },
                 AccountRef {
@@ -850,6 +855,7 @@ mod tests {
                     email: "b@example.com".into(),
                     servers: None,
                     oauth: None,
+                    contact_pictures: false,
                     granted: Vec::new(),
                 },
             ],

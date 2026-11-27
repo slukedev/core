@@ -43,6 +43,11 @@ const SCOPE: &str = "https://outlook.office.com/IMAP.AccessAsUser.All \
                      https://outlook.office.com/SMTP.Send offline_access openid email profile";
 /// What `AccountRef.oauth` says for an account that signs in here.
 pub const PROVIDER: &str = "microsoft";
+/// Outlook contacts, through Graph: consented to on its own sign-in when turned on. Graph is
+/// another resource than Outlook's mail, so its tokens are asked for apart (one resource per
+/// token) from the same refresh token.
+pub const GRAPH_CONTACTS: &str = "https://graph.microsoft.com/Contacts.Read";
+const GRAPH_SCOPE: &str = "https://graph.microsoft.com/Contacts.Read offline_access";
 
 const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "microsoft-refresh-token";
@@ -142,6 +147,9 @@ struct TokenResponse {
     expires_in: u64,
     refresh_token: Option<String>,
     id_token: Option<String>,
+    /// What the token is for, space separated.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
 /// A number of seconds, as a number or (older endpoints) as text.
@@ -246,6 +254,8 @@ pub struct Tokens {
     /// The access token and when it is over, by the wall clock: an `Instant` stands still
     /// while the Mac sleeps, and the token does not.
     access: Mutex<Option<(String, SystemTime)>>,
+    /// The same for Graph (contacts), renewed under the same lock as the mail's.
+    graph: Mutex<Option<(String, SystemTime)>>,
 }
 
 impl Tokens {
@@ -255,6 +265,73 @@ impl Tokens {
             account,
             refresh: Mutex::new(refresh_token),
             access: Mutex::new(None),
+            graph: Mutex::new(None),
+        }
+    }
+
+    /// An access token for Graph's contacts. Renewed from the refresh token under the same
+    /// lock as the mail's, and the rotated refresh token is saved the same way. Microsoft
+    /// refusing it (no consent yet, or withdrawn) is `Stopped::NotAllowed`, never a sign-out:
+    /// the mail's sign-in is untouched by it.
+    pub fn graph_access_token(&self) -> Result<String> {
+        let cached = || {
+            let graph = locked(&self.graph);
+            let (token, expiry) = graph.as_ref()?;
+            (SystemTime::now() < *expiry).then(|| token.clone())
+        };
+        if let Some(token) = cached() {
+            return Ok(token);
+        }
+        let mut refresh = locked(&self.refresh);
+        if let Some(token) = cached() {
+            return Ok(token);
+        }
+        let reply = token_request(&[
+            ("client_id", &self.config.client_id),
+            ("grant_type", "refresh_token"),
+            ("refresh_token", refresh.as_str()),
+            ("scope", GRAPH_SCOPE),
+        ])
+        .map_err(|error| {
+            if error.is::<Offline>() {
+                error
+            } else {
+                crate::contacts::account::Stopped::NotAllowed.into()
+            }
+        })?;
+        let granted = reply
+            .scope
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .any(|s| {
+                s.eq_ignore_ascii_case(GRAPH_CONTACTS) || s.eq_ignore_ascii_case("Contacts.Read")
+            });
+        if !granted {
+            return Err(crate::contacts::account::Stopped::NotAllowed.into());
+        }
+        let expiry = SystemTime::now() + Duration::from_secs(reply.expires_in.saturating_sub(60));
+        *locked(&self.graph) = Some((reply.access_token.clone(), expiry));
+        if let Some(new) = reply
+            .refresh_token
+            .as_ref()
+            .filter(|new| !new.is_empty() && new.as_str() != refresh.as_str())
+        {
+            refresh.clone_from(new);
+            if let Some(account) = &self.account
+                && store_refresh_token(account, new).is_err()
+            {
+                eprintln!("nimbra: could not save the renewed Microsoft sign-in");
+            }
+        }
+        Ok(reply.access_token)
+    }
+
+    /// Drops a Graph token Graph refused, so the next one asked for is new.
+    pub fn forget_graph(&self, refused: &str) {
+        let mut graph = locked(&self.graph);
+        if graph.as_ref().is_some_and(|(token, _)| token == refused) {
+            *graph = None;
         }
     }
 
@@ -344,6 +421,7 @@ impl Tokens {
             account: Some(account.to_string()),
             refresh: Mutex::new(refresh),
             access: Mutex::new(locked(&self.access).clone()),
+            graph: Mutex::new(None),
         })
     }
 }
@@ -376,6 +454,27 @@ fn authorize_url(
         url.query_pairs_mut().append_pair("login_hint", hint);
     }
     Ok(url.into())
+}
+
+/// The sign-in page's address, also asking consent for `more`.
+fn with_consent(url: &str, more: &[&str]) -> Result<String> {
+    if more.is_empty() {
+        return Ok(url.to_string());
+    }
+    let mut parsed = url::Url::parse(url)?;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let v = if k == "scope" {
+                format!("{v} {}", more.join(" "))
+            } else {
+                v.into_owned()
+            };
+            (k.into_owned(), v)
+        })
+        .collect();
+    parsed.query_pairs_mut().clear().extend_pairs(pairs);
+    Ok(parsed.into())
 }
 
 /// What one request to the loopback listener was.
@@ -513,6 +612,16 @@ impl SignIn {
     /// Starts listening and returns the URL to open in the browser. `hint` (an address)
     /// is filled in on Microsoft's page.
     pub fn start(config: &Config, hint: Option<&str>) -> Result<(Self, String)> {
+        Self::start_with(config, hint, &[])
+    }
+
+    /// The same, also asking consent for `more` (another resource's scopes, such as
+    /// `GRAPH_CONTACTS`). The code is still redeemed for the mail only.
+    pub fn start_with(
+        config: &Config,
+        hint: Option<&str>,
+        more: &[&str],
+    ) -> Result<(Self, String)> {
         let listeners = loopback()?;
         for listener in &listeners {
             listener.set_nonblocking(true)?;
@@ -520,6 +629,7 @@ impl SignIn {
         // The app's registration has `http://localhost`, which takes any port.
         let redirect_uri = format!("http://localhost:{}", listeners[0].local_addr()?.port());
         let (authorization, url) = Authorization::start(config, &redirect_uri, hint)?;
+        let url = with_consent(&url, more)?;
         Ok((
             Self {
                 listeners,
@@ -770,6 +880,19 @@ mod tests {
         );
         let error = token_error(500, "<html>\r\nsecret</html>");
         assert_eq!(error.to_string(), "Microsoft refused the sign-in (500)");
+    }
+
+    #[test]
+    fn a_consent_sign_in_asks_for_contacts_and_keeps_the_mail_scopes() {
+        let (_, url) = SignIn::start_with(&config(), None, &[GRAPH_CONTACTS]).unwrap();
+        let url = url::Url::parse(&url).unwrap();
+        let scope = url
+            .query_pairs()
+            .find(|(k, _)| k == "scope")
+            .unwrap()
+            .1
+            .into_owned();
+        assert_eq!(scope, format!("{SCOPE} {GRAPH_CONTACTS}"));
     }
 
     #[test]
