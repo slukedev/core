@@ -168,6 +168,10 @@ pub struct AccountRef {
     /// "microsoft" (its sign-in is in the keychain). None for a password.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub oauth: Option<String>,
+    /// The scopes the last sign-in was granted, so the next one asks for all of them again
+    /// (installed apps get no incremental consent: a sign-in has what it asks for).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub granted: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
@@ -650,6 +654,7 @@ mod tests {
             email: format!("{id}@example.com"),
             servers: None,
             oauth: None,
+            granted: Vec::new(),
         };
         Settings {
             accounts: vec![account("a"), account("b"), account("c")],
@@ -838,12 +843,14 @@ mod tests {
                     email: "a@example.com".into(),
                     servers: None,
                     oauth: None,
+                    granted: Vec::new(),
                 },
                 AccountRef {
                     id: "bbbbbbbbbbbb".into(),
                     email: "b@example.com".into(),
                     servers: None,
                     oauth: None,
+                    granted: Vec::new(),
                 },
             ],
             ..Settings::default()
@@ -1234,5 +1241,19 @@ mod tests {
         let settings = read(file).unwrap();
         assert_eq!(settings.reader_text, TextSize::Default);
         assert_eq!(settings.accounts.len(), 1);
+    }
+
+    #[test]
+    fn the_scopes_a_sign_in_was_granted_are_kept_and_none_is_not_written() {
+        let mut settings = two();
+        assert!(
+            !serde_json::to_string(&settings)
+                .unwrap()
+                .contains("granted")
+        );
+        settings.accounts[0].granted = vec!["https://mail.google.com/".into()];
+        let back: Settings =
+            serde_json::from_slice(&serde_json::to_vec(&settings).unwrap()).unwrap();
+        assert_eq!(back.accounts[0].granted, ["https://mail.google.com/"]);
     }
 }

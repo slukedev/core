@@ -1961,6 +1961,9 @@ impl Provider for Client {
     fn profile_photo(&self) -> Result<Photo> {
         Client::profile_photo(self)
     }
+    fn granted(&self) -> Vec<String> {
+        Client::granted(self)
+    }
     fn writes(&self) -> u64 {
         Client::writes(self)
     }

@@ -83,6 +83,20 @@ pub fn forget_secrets_and_mail(id: &str) {
     store::wipe(id);
 }
 
+/// Signing out on purpose: deletes what the device keeps of the account, as
+/// `forget_secrets_and_mail` does, and then asks Google to revoke its sign-in, so that a copy
+/// of the refresh token taken earlier stops working too. Microsoft offers apps like this no
+/// revocation: its sign-in is only deleted here. Not for a sign-out an error caused, which
+/// keeps what was never sent (`store::wipe_mail`). Blocking (Keychain, disk, network).
+pub fn sign_out(id: &str) {
+    let google = gmail::stored_refresh_token(id).ok().flatten();
+    forget_secrets_and_mail(id);
+    // Last: nothing above waits on Google.
+    if let Some(token) = google {
+        gmail::revoke(&token);
+    }
+}
+
 /// Takes an account out of the settings: its entry, its signatures, and its place as the
 /// default account.
 pub fn remove(settings: &mut Settings, id: &str) {
@@ -112,6 +126,7 @@ mod tests {
             email: email.into(),
             servers: None,
             oauth: None,
+            granted: Vec::new(),
         }
     }
 

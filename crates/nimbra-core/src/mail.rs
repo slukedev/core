@@ -1344,6 +1344,11 @@ pub trait Provider: Send + Sync {
     fn profile_photo(&self) -> Result<Photo> {
         Ok(Photo::NoPhoto)
     }
+    /// The scopes the sign-in has, where the provider says (Google), so a new sign-in asks
+    /// for all of them again.
+    fn granted(&self) -> Vec<String> {
+        Vec::new()
+    }
     /// Changes asked for so far, so that what was listed before one is known to be old.
     fn writes(&self) -> u64;
     /// Forgets the list rows kept in memory.
