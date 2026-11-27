@@ -179,8 +179,17 @@ impl Engine {
             }
             None => (mail::new_account_id()?, None),
         };
-        let (authorization, url) =
-            gmail::Authorization::start(config, &redirect_uri, full_access, expected.as_deref())?;
+        let more: &[&str] = if full_access {
+            &[gmail::MAIL_FULL]
+        } else {
+            &[]
+        };
+        let (authorization, url) = gmail::Authorization::start(
+            config,
+            &redirect_uri,
+            &gmail::scopes(&[], more),
+            expected.as_deref(),
+        )?;
         let existing = expected.is_some();
         self.pend(
             url,

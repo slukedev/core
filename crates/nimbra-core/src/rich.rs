@@ -5,9 +5,7 @@
 //! order, and remote images are only described here, never fetched. Fetching happens
 //! separately, on request, through [`fetch_image`].
 
-use std::io::Read as _;
 use std::ops::Range;
-use std::time::Duration;
 
 use anyhow::{Result, bail};
 use scraper::{ElementRef, Html, Node};
@@ -569,7 +567,7 @@ fn clean(text: &str) -> String {
 
 // ------------------------------------------------------------------ images
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ImageKind {
     Png,
     Jpeg,
@@ -577,55 +575,24 @@ pub enum ImageKind {
     Webp,
 }
 
-/// Downloads one remote image, on the user's request.
-///
-/// Limited to https on a public host name, at every redirect, and to hosts whose
-/// addresses are all public, so a message cannot make the app probe the local network.
-/// With a size cap and a timeout. The format is taken from the bytes, not from what the
-/// server claims.
+/// Downloads one remote image, on the user's request, through `fetch` (https on a public
+/// host name at every redirect, to hosts whose addresses are all public, with a size cap
+/// and a deadline), so a message cannot make the app probe the local network. The format
+/// is taken from the bytes, not from what the server claims.
 pub fn fetch_image(url: &str) -> Result<(ImageKind, Vec<u8>)> {
-    const MAX_REDIRECTS: usize = 3;
-    let mut url = image_url(url)?;
-    // The checked addresses are the ones connected to: no second lookup can swap them.
-    let agent = ureq::AgentBuilder::new()
-        .redirects(0)
-        .https_only(true)
-        .resolver(public_addresses)
-        .timeout(Duration::from_secs(10))
-        .build();
-    let mut redirects = 0;
-    let response = loop {
-        let response = agent
-            .get(url.as_str())
-            .call()
-            .map_err(|_| anyhow::anyhow!("image could not be loaded"))?;
-        if !(300..400).contains(&response.status()) {
-            break response;
-        }
-        redirects += 1;
-        if redirects > MAX_REDIRECTS {
-            bail!("image could not be loaded");
-        }
-        let Some(location) = response.header("location") else {
-            bail!("image could not be loaded");
-        };
-        url = image_url(url.join(location)?.as_str())?;
+    use crate::fetch::{Fetched, Limits, Policy};
+    let Fetched::Body(bytes) =
+        crate::fetch::get(url, "image/*", Limits::new(MAX_IMAGE_BYTES), Policy::Public)?
+    else {
+        bail!("image could not be loaded");
     };
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_IMAGE_BYTES + 1)
-        .read_to_end(&mut bytes)?;
-    if bytes.len() as u64 > MAX_IMAGE_BYTES {
-        bail!("image is too large");
-    }
     let kind = sniff(&bytes).ok_or_else(|| anyhow::anyhow!("not a supported image"))?;
     Ok((kind, bytes))
 }
 
 /// An https URL on a public-looking host name: no IP literals, no names for this Mac or
 /// its local network.
-fn image_url(url: &str) -> Result<url::Url> {
+pub(crate) fn image_url(url: &str) -> Result<url::Url> {
     let parsed = url::Url::parse(url)?;
     let host = match (parsed.scheme(), parsed.host()) {
         ("https", Some(url::Host::Domain(host))) => host.to_ascii_lowercase(),
@@ -644,7 +611,7 @@ fn image_url(url: &str) -> Result<url::Url> {
 }
 
 /// The addresses of `netloc` ("host:port"), refused unless every one is public.
-fn public_addresses(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
+pub(crate) fn public_addresses(netloc: &str) -> std::io::Result<Vec<std::net::SocketAddr>> {
     use std::net::ToSocketAddrs as _;
     let addresses: Vec<_> = netloc.to_socket_addrs()?.collect();
     if addresses.is_empty() || addresses.iter().any(|a| !is_public(a.ip())) {
@@ -887,6 +854,42 @@ mod tests {
     }
 
     #[test]
+    fn only_public_addresses_are_dialled() {
+        for private in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "255.255.255.255",
+            "224.0.0.1",
+            "198.18.0.1",
+            "::1",
+            "::",
+            "fe80::1",
+            "fd00::1",
+            "fec0::1",
+            "::ffff:192.168.1.1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:101::1",
+            "2001:db8::1",
+        ] {
+            assert!(!is_public(private.parse().unwrap()), "{private}");
+        }
+        for public in [
+            "93.184.216.34",
+            "1.1.1.1",
+            "2606:4700:4700::1111",
+            "64:ff9b::101:101",
+        ] {
+            assert!(is_public(public.parse().unwrap()), "{public}");
+        }
+    }
+
+    #[test]
     fn image_url_refuses_hosts_that_name_this_machine_or_its_network() {
         for url in [
             "https://2130706433/a.png",
@@ -962,6 +965,89 @@ mod tests {
     #[test]
     fn resolver_refuses_a_name_for_this_machine() {
         assert!(public_addresses("localhost:443").is_err());
+    }
+
+    #[test]
+    fn a_name_that_resolves_to_the_local_network_is_not_dialled() {
+        assert!(public_addresses("127.0.0.1:443").is_err());
+        assert!(public_addresses("[::1]:443").is_err());
+        assert!(public_addresses("192.168.1.1:443").is_err());
+    }
+
+    #[test]
+    fn deep_nesting_is_read_without_overflowing_a_small_stack() {
+        // The size of the GCD worker threads GPUI's background executor runs on.
+        const STACK: usize = 512 * 1024;
+        for tag in ["div", "b", "a href='https://x.test'", "blockquote", "ul"] {
+            let html = format!("{}deep text", format!("<{tag}>").repeat(MAX_DEPTH - 10));
+            let blocks = std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn(move || from_html(&html))
+                .unwrap()
+                .join()
+                .expect("the walk overflowed its stack");
+            assert!(
+                blocks.iter().any(|b| b.text.contains("deep text")),
+                "{tag}: {blocks:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn nesting_deeper_than_any_mail_is_cut_before_parsing() {
+        let html = format!("<p>kept</p>{}lost", "<div>".repeat(300_000));
+        assert_eq!(texts(&from_html(&html)), ["kept"]);
+    }
+
+    #[test]
+    fn tags_the_parser_closes_by_itself_do_not_count_as_nesting() {
+        let html = format!("{}<p>end</p>", "<p>x<br><li>y<td>z".repeat(MAX_DEPTH));
+        assert_eq!(shallow(&html), html);
+    }
+
+    fn total(blocks: &[Block]) -> usize {
+        blocks.iter().map(|b| b.text.len()).sum()
+    }
+
+    #[test]
+    fn one_huge_text_node_is_capped() {
+        let blocks = from_html(&format!("<p>{}</p>", "word ".repeat(400_000)));
+        assert!(total(&blocks) <= MAX_CHARS, "{}", total(&blocks));
+    }
+
+    #[test]
+    fn one_huge_preformatted_block_is_capped() {
+        let blocks = from_html(&format!("<pre>{}</pre>", "é".repeat(1_000_000)));
+        assert!(total(&blocks) <= MAX_CHARS, "{}", total(&blocks));
+    }
+
+    #[test]
+    fn one_huge_plain_text_paragraph_is_capped() {
+        let blocks = from_text(vec!["é".repeat(1_000_000), "next".into()]);
+        assert!(total(&blocks) <= MAX_CHARS, "{}", total(&blocks));
+    }
+
+    #[test]
+    fn bidi_overrides_are_dropped_from_the_body_but_right_to_left_text_stays() {
+        let html =
+            "<p>Pay \u{202E}gnp.exe\u{202C} now</p><pre>a\u{2066}b</pre><p>שלום\u{200F} עולם</p>";
+        assert_eq!(
+            texts(&from_html(html)),
+            ["Pay gnp.exe now", "ab", "שלום\u{200F} עולם"]
+        );
+        assert_eq!(
+            texts(&from_text(vec!["x\u{202D}y\u{200B}z".into()])),
+            ["xyz"]
+        );
+    }
+
+    #[test]
+    fn deeply_nested_text_keeps_its_order_and_drops_what_is_hidden() {
+        let html = format!(
+            "{}<p>one</p><script>bad()</script><span style='display:none'>hidden</span>two<br>three",
+            "<div>".repeat(1_000)
+        );
+        assert_eq!(texts(&from_html(&html)), ["one", "two\nthree"]);
     }
 
     #[test]

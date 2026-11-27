@@ -18,19 +18,28 @@ chacha20poly1305 = "0.10"
 chrono = "0.4.45"
 futures = "0.3"
 getrandom = "0.2"
-html2text = "0.17.4"
 keyring = { version = "3", features = ["apple-native", "windows-native"] }
 # IMAP for accounts that are not Gmail. Without its own TLS: `tls.rs` gives it rustls.
 imap = { version = "=3.0.0-alpha.15", default-features = false }
 # Its protocol types (folder attributes, appended UIDs), which it does not re-export.
 imap-proto = "0.16"
 mail-parser = { version = "1.0.2", features = ["full_encoding"] }
-# The same TLS stack ureq uses, for IMAP and SMTP.
+# TLS for every connection: IMAP, SMTP and HTTPS (`tls.rs`, `net.rs`).
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+# Certificates checked by the system, as Safari checks them (see `tls.rs`).
+rustls-platform-verifier = "0.7"
 scraper = "0.29.0"
 serde = { version = "1.0.229", features = ["derive"] }
 serde_json = "1.0.154"
 sha2 = "0.11.2"
-ureq = { version = "2", features = ["json"] }
+# HTTP without its own TLS: `net.rs` gives it rustls with the system's certificate checks.
+# Held to 3.5: `net.rs` uses its `unversioned` connector API, which may change in a minor release.
+ureq = { version = "~3.5", default-features = false, features = ["json", "gzip"] }
 url = "2.5.9"
 webpki-roots = "1"
+
+[dev-dependencies]
+# Compressed replies for the network tests. The version ureq already builds.
+flate2 = "1"
+# A throwaway certificate authority for the TLS tests.
+rcgen = "0.14"

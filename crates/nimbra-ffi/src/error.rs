@@ -69,9 +69,9 @@ impl NimbraError {
 impl From<anyhow::Error> for NimbraError {
     fn from(error: anyhow::Error) -> Self {
         if let Some(out) = error.downcast_ref::<mail::SignedOut>() {
-            // Empty while a sign-in is not yet any account's (`mail::SignedOut`).
+            // `None` while a sign-in is not yet any account's. The first account's id is "".
             return NimbraError::SignedOut {
-                account_id: Some(out.account.clone()).filter(|id| !id.is_empty()),
+                account_id: out.account.clone(),
             };
         }
         // Only checking a password gives it bare (`smtp::check_login`): a connection's
@@ -107,17 +107,19 @@ mod tests {
 
     #[test]
     fn signed_out_names_an_account_id_or_none() {
-        let theirs = anyhow::Error::from(mail::SignedOut {
-            account: "a1b2".into(),
-        });
+        let theirs = anyhow::Error::from(mail::SignedOut::of("a1b2"));
         assert!(matches!(
             NimbraError::from(theirs),
             NimbraError::SignedOut { account_id: Some(id) } if id == "a1b2"
         ));
+        // The first account's id is "": it is that account's, not nobody's.
+        let first = anyhow::Error::from(mail::SignedOut::of(""));
+        assert!(matches!(
+            NimbraError::from(first),
+            NimbraError::SignedOut { account_id: Some(id) } if id.is_empty()
+        ));
         // A password checked while adding an account: no account yet.
-        let adding = anyhow::Error::from(mail::SignedOut {
-            account: String::new(),
-        });
+        let adding = anyhow::Error::from(mail::SignedOut::unclaimed());
         assert!(matches!(
             NimbraError::from(adding),
             NimbraError::SignedOut { account_id: None }

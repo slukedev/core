@@ -32,9 +32,12 @@ pub mod contacts;
 pub mod contain;
 pub mod discover;
 pub mod dns;
+pub mod fetch;
 pub mod gmail;
 #[cfg(any(test, feature = "test-support"))]
 pub mod hostile;
+#[cfg(any(test, feature = "test-support"))]
+pub mod http_fake;
 pub mod imap_mail;
 pub mod leaving;
 pub mod listing;
@@ -42,6 +45,7 @@ pub mod mail;
 pub mod mailto;
 pub mod microsoft;
 pub mod mime;
+pub mod net;
 pub mod notifying;
 pub mod oauth;
 pub mod outbox;

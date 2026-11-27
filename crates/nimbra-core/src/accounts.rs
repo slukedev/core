@@ -25,7 +25,7 @@ pub fn stored_credential(
             Credential::Microsoft(Arc::new(microsoft::Tokens::new(
                 config.clone(),
                 token,
-                id.to_string(),
+                Some(id.to_string()),
             )))
         }),
         None => servers::stored_password(id)?.map(Credential::Password),
@@ -41,7 +41,7 @@ pub fn imap_connection(
     let servers = account.servers.clone()?;
     Some(contacts::wrap(
         crate::imap_mail::Client::new(
-            account.id.clone(),
+            Some(account.id.clone()),
             account.email.clone(),
             servers,
             credential?,

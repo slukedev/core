@@ -157,28 +157,25 @@ fn bimi_url(record: &str) -> Option<Option<String>> {
     )
 }
 
-/// The logo at `url`: over https only, no larger than `MAX_LOGO`, and an SVG document
-/// with no scripts or embedded HTML (it is drawn by resvg, which runs no scripts and loads
-/// nothing, but what isn't a plain logo isn't kept either). Blocking (network).
+/// The logo at `url`: over https to a public address only, every redirect checked again
+/// (`fetch`), no larger than `MAX_LOGO`, and an SVG document with nothing in it but drawing
+/// (`is_plain_svg`). A server that refuses has no logo to give. Blocking (network).
 fn fetch(url: &str) -> Result<Option<Vec<u8>>> {
-    use std::io::Read;
-    let agent = ureq::AgentBuilder::new()
-        .https_only(true)
-        .redirects(3)
-        .timeout(TIMEOUT)
-        .build();
-    let response = match agent.get(url).call() {
-        Ok(response) => response,
-        // The server answered, with an error: it has no logo to give.
-        Err(ureq::Error::Status(..)) => return Ok(None),
-        Err(error) => return Err(error.into()),
+    fetch_by(url, crate::fetch::Policy::Public)
+}
+
+fn fetch_by(url: &str, policy: crate::fetch::Policy) -> Result<Option<Vec<u8>>> {
+    use crate::fetch::{Fetched, Limits, Refused};
+    let limits = Limits {
+        bytes: MAX_LOGO as u64,
+        deadline: TIMEOUT,
     };
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_LOGO as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    Ok(is_plain_svg(&bytes).then_some(bytes))
+    match crate::fetch::get(url, "image/svg+xml", limits, policy) {
+        Ok(Fetched::Body(bytes)) => Ok(is_plain_svg(&bytes).then_some(bytes)),
+        Ok(Fetched::NotFound) => Ok(None),
+        Err(error) if error.is::<Refused>() => Ok(None),
+        Err(error) => Err(error),
+    }
 }
 
 /// An SVG document small enough, with nothing in it but drawing.
@@ -297,5 +294,45 @@ mod tests {
         // No DNS or network here: it comes from the store.
         assert_eq!(logo(&store, "GitHub.com.").unwrap(), Some(svg));
         assert!(logo(&store, "not a domain").is_err());
+    }
+
+    #[test]
+    fn a_logo_on_a_private_address_is_never_fetched() {
+        for url in [
+            "https://127.0.0.1/logo.svg",
+            "https://10.0.0.8/logo.svg",
+            "https://[::1]/logo.svg",
+            "https://localhost/logo.svg",
+            "http://example.com/logo.svg",
+        ] {
+            assert!(fetch(url).is_err(), "{url}");
+        }
+    }
+
+    #[test]
+    fn a_logo_redirected_to_a_private_address_is_never_fetched() {
+        use crate::http_fake::{Reply, Server};
+        let server = Server::start(|_| Reply::redirect("http://10.0.0.8/logo.svg"));
+        let url = format!("{}/logo.svg", server.base);
+        let error = fetch_by(&url, crate::fetch::Policy::Loopback).unwrap_err();
+        assert!(!error.is::<crate::fetch::Refused>(), "{error:#}");
+        assert_eq!(server.requests().len(), 1);
+    }
+
+    #[test]
+    fn a_logo_refused_by_its_server_is_none_and_a_plain_svg_is_kept() {
+        use crate::http_fake::{Reply, Server};
+        let refusing = Server::start(|_| Reply::status(403));
+        let url = format!("{}/logo.svg", refusing.base);
+        assert_eq!(
+            fetch_by(&url, crate::fetch::Policy::Loopback).unwrap(),
+            None
+        );
+        let serving = Server::start(|_| Reply::ok("<svg viewBox=\"0 0 1 1\"/>"));
+        let url = format!("{}/logo.svg", serving.base);
+        assert_eq!(
+            fetch_by(&url, crate::fetch::Policy::Loopback).unwrap(),
+            Some(b"<svg viewBox=\"0 0 1 1\"/>".to_vec())
+        );
     }
 }

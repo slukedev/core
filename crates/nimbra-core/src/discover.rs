@@ -28,7 +28,6 @@
 //! - Microsoft and Google no longer take passwords over IMAP, so their addresses come back
 //!   as `NeedsOAuth`, as does any config that only offers OAuth2.
 
-use std::io::Read as _;
 use std::time::Duration;
 
 use anyhow::{Result, bail};
@@ -100,11 +99,12 @@ pub fn discover(email: &str) -> Result<Found> {
         format!("https://autoconfig.{domain}/mail/config-v1.1.xml?emailaddress={address}"),
         format!("https://{domain}/.well-known/autoconfig/mail/config-v1.1.xml"),
     ];
-    let agent = ureq::AgentBuilder::new()
-        .timeout(TIMEOUT)
-        .https_only(true)
-        .redirects(MAX_REDIRECTS)
-        .build();
+    let agent = crate::net::agent(crate::net::Settings {
+        total: Some(TIMEOUT),
+        https_only: true,
+        redirects: MAX_REDIRECTS,
+        ..crate::net::Settings::default()
+    });
     let from = |url: &str| parse(&fetch(&agent, url)?, email);
     if let Some(found) = own.iter().find_map(|url| from(url)) {
         return Ok(found);
@@ -181,7 +181,7 @@ fn probe(domain: &str, mx: Option<&str>, email: &str) -> Option<Found> {
 /// Whether `host` takes mail on 587 and turns secure there (STARTTLS) with a certificate
 /// valid for it. Only the greeting, EHLO and STARTTLS are exchanged.
 fn starttls_ok(host: &str) -> bool {
-    use std::io::{BufRead as _, BufReader, Write as _};
+    use std::io::{BufRead as _, BufReader, Read as _, Write as _};
     let check = || -> Result<()> {
         let tcp = crate::tls::tcp(host, 587)?;
         let mut reader = BufReader::new(tcp.try_clone()?);
@@ -300,19 +300,12 @@ fn url_domain(email: &str) -> Option<String> {
 /// The body of an HTTPS answer, or `None` for any failure (no answer, not 200, too big,
 /// not text, or redirected away from HTTPS).
 fn fetch(agent: &ureq::Agent, url: &str) -> Option<String> {
+    use ureq::ResponseExt as _;
     let response = agent.get(url).call().ok()?;
-    if response.status() != 200 || !response.get_url().starts_with("https://") {
+    if response.status() != 200 || response.get_uri().scheme_str() != Some("https") {
         return None;
     }
-    let mut body = Vec::new();
-    response
-        .into_reader()
-        .take(MAX_BYTES + 1)
-        .read_to_end(&mut body)
-        .ok()?;
-    if body.len() as u64 > MAX_BYTES {
-        return None;
-    }
+    let body = crate::net::read_capped(response.into_body().into_reader(), MAX_BYTES).ok()??;
     String::from_utf8(body).ok()
 }
 

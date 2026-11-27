@@ -6,11 +6,18 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 
 ### Breaking
 - Both crates need Rust 1.98 (`rust-version = "1.98"`): mail-parser 1, which the engine now parses mail with, needs it.
+- ureq 2 is replaced by ureq 3.5 (held to `~3.5`). Code that named `ureq` types through the engine moves with it.
+- `mail::SignedOut::account` is now an `Option<String>`: `None` for a sign-in that is no account's yet, made with `SignedOut::unclaimed()`; `SignedOut::of(id)` names an account (the first account's id is `""`). `SignedOut::ended` says whether an error ended the shown account's sign-in, another's, or none.
+- `imap_mail::Client::new` takes the account id as an `Option<String>` (`None` while adding an account).
+- `gmail::SignIn::start` and `gmail::Authorization::start` take the scopes to ask for (`gmail::scopes(granted, more)`) instead of `full: bool`; `gmail::BASE_SCOPES`, `gmail::MAIL_FULL` and `gmail::scopes` are public.
 
 ### Added
 - `contain::locked` (a lock, even one a panicking thread held) and `contain::contained` (a panic turned into `None`), which the engine takes its locks through and the apps can share; and, with `test-support`, `hostile`, a seeded generator of hostile text for tests of the code that reads mail.
 - `rich::text_of_html`: the text of an HTML body, a paragraph to a line, quoted history and form text included. Mail with only an HTML part is quoted and previewed through it.
-- `blocking::unwanted`: whether a thread is in Spam or Blocked, where remote images never load and Unsubscribe is not offered. `mail::gmail_link`: where Gmail shows a thread for an account.
+- `blocking::is_unwanted`: whether a thread is in Spam or Blocked, where remote images never load and Unsubscribe is not offered. `mail::gmail_link`: where Gmail shows a thread for an account.
+- `net`: the one HTTPS agent (`net::agent`, `net::shared`, `net::post`) with the system's certificate checks, no proxy from the environment, no cookies, capped and stall-timed reads (`net::read_capped`), and `net::never_left` for failures that certainly sent nothing. `fetch::get`: downloads from a host that mail named, to public addresses only, every redirect checked again, with `fetch::Refused` for a server's error status. With `test-support`, `http_fake`, a local HTTP server for tests.
+- `gmail::Client::granted` and `gmail::revoke`.
+- `mail::Replaced`, `mail::newest_sign_in` and `mail::still_newest`: a browser sign-in stops waiting once a newer one starts.
 
 ### Changed
 - MIME parsing moved from mail-parser 0.11 to 1.0.2. A corpus of 24 hard messages (encoded words, RFC 2231 names, broken boundaries, cut quoted-printable and base64, Latin-1, groups, forwarded mail) pins what `mime` reads from each, so any later parser change shows as a diff.
@@ -19,6 +26,11 @@ Changes to the mail engine (the `nimbra-core` crate) and its Swift API (the `Nim
 - A panic while a lock was held no longer makes every later use of that lock panic too (contacts, IMAP and Microsoft connections, the settings writer): what the locks guard stays usable.
 - Hostile mail is read in bounded time and memory: HTML is cut where its elements would nest past 2,000 (deeper mail took the HTML parser hours), each text node and the whole text take at most 60,000 characters, and subjects and names at most 1,000.
 - Bidi overrides and isolates and other characters that reorder or hide text are dropped from subjects, names, file names and the text shown; right-to-left text and its marks stay.
+- Every certificate (IMAP, SMTP and HTTPS) is checked by the platform verifier (`rustls-platform-verifier`), so the system's trust settings, MDM-installed authorities and revocation apply; Mozilla's roots are used only when it cannot start.
+- A write to Gmail or Microsoft never follows a redirect, and a redirect after one counts as may have arrived; profile photos and revocations follow none. A Gmail request stalls out after 20 s whatever its overall deadline, replies are read up to a cap, and connections are not reused after a failure.
+- Brand logos are fetched through `fetch`: never from an address on this device or its network, not even through a redirect.
+- An error that ends no account's sign-in (a sign-in being added) no longer counts as the first account's, whose id is `""`; the Swift API now passes `SignedOut(accountId: "")` for that account instead of `nil`.
+- IMAP: a NO from a busy or unavailable server (RFC 5530) is no longer a sign-out.
 
 ## [0.1.3] - 2026-11-27
 

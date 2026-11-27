@@ -9,13 +9,15 @@
 //!   which is checked as strictly (`Authorization::finish`, `oauth::code`).
 //! - The refresh token lives in the OS keychain. Access tokens stay in memory.
 //! - Tokens and the client secret are never logged or put into error messages.
-//! - HTML mail is converted to text; no remote content is ever fetched.
+//! - Nothing here fetches what a message links to. Its HTML goes to the locked-down web
+//!   view (where remote images follow the user's setting) and through the converters to
+//!   text; images embedded in the message are inlined, within a budget.
 
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime};
 
 use anyhow::{Context as _, Result, anyhow, bail};
@@ -23,13 +25,18 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use ureq::SendBody;
+use ureq::http::Method;
 
 use crate::contain::locked;
 use crate::mail::*;
+use crate::mime::{self, Embedded, inline_cid_images};
+use crate::net::Response;
 use crate::store::Store;
 
 const AUTH_URL: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
+const REVOKE_URL: &str = "https://oauth2.googleapis.com/revoke";
 const API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 /// Media upload endpoint, for messages with attachments.
 const UPLOAD: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
@@ -37,10 +44,35 @@ const UPLOAD: &str = "https://gmail.googleapis.com/upload/gmail/v1/users/me";
 const COUNT_CAP: u32 = 10_000;
 /// Read, archive and label (no permanent delete), plus the basic profile (name and photo)
 /// for the account row.
-const SCOPE: &str =
-    "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/userinfo.profile";
+pub const BASE_SCOPES: [&str; 2] = [
+    "https://www.googleapis.com/auth/gmail.modify",
+    "https://www.googleapis.com/auth/userinfo.profile",
+];
 /// Asked for only when the user first deletes something permanently: full mail access.
-const FULL_SCOPE: &str = "https://www.googleapis.com/auth/gmail.modify https://www.googleapis.com/auth/userinfo.profile https://mail.google.com/";
+pub const MAIL_FULL: &str = "https://mail.google.com/";
+/// The user's contacts and "Other contacts" (people written to), for pictures and
+/// suggestions: asked for only when they are turned on.
+pub const CONTACTS: &str = "https://www.googleapis.com/auth/contacts.readonly";
+pub const OTHER_CONTACTS: &str = "https://www.googleapis.com/auth/contacts.other.readonly";
+
+/// What a sign-in asks for: the base, everything this sign-in was granted before, and
+/// `more`. Installed apps get no incremental consent (Google: "Incremental authorization is
+/// not supported for installed apps"), so a sign-in that asked for less would lose the rest.
+pub fn scopes(granted: &[String], more: &[&str]) -> Vec<String> {
+    let known = [MAIL_FULL, CONTACTS, OTHER_CONTACTS];
+    let mut asked: Vec<String> = BASE_SCOPES.iter().map(|s| s.to_string()).collect();
+    let wanted = granted
+        .iter()
+        .map(String::as_str)
+        .filter(|s| known.contains(s))
+        .chain(more.iter().copied());
+    for scope in wanted {
+        if !asked.iter().any(|a| a == scope) {
+            asked.push(scope.to_string());
+        }
+    }
+    asked
+}
 /// The signed-in user's basic profile (name and photo address).
 const USERINFO: &str = "https://openidconnect.googleapis.com/v1/userinfo";
 /// The same person in the People API, which also says whether a photo is their own or the
@@ -52,7 +84,16 @@ const PHOTO_LIMIT: u64 = 2 * 1024 * 1024;
 const KEYCHAIN_SERVICE: &str = "nimbra";
 const KEYCHAIN_USER: &str = "gmail-refresh-token";
 const SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
+/// How long Gmail may take to connect, or stay silent once connected.
 const HTTP_TIMEOUT: Duration = Duration::from_secs(20);
+/// How long a whole exchange may take, before the time its upload needs. Enforced apart
+/// from `HTTP_TIMEOUT`: an overall timeout from ureq would end a slow upload that keeps moving.
+const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(300);
+/// The slowest upload allowed for, in bytes a second (a weak hotel or tethered link).
+const SLOWEST_UPLOAD: u64 = 16 * 1024;
+/// The largest reply read. Gmail takes messages of up to 50 MB, and its JSON carries an
+/// attachment as base64, a third larger.
+const REPLY_LIMIT: u64 = 72 * 1024 * 1024;
 /// How many pages of the change feed to read before giving up and fetching afresh.
 const HISTORY_PAGES: usize = 10;
 
@@ -60,24 +101,202 @@ const HISTORY_PAGES: usize = 10;
 #[derive(Clone, Copy)]
 enum Payload<'a> {
     None,
-    Json(&'a serde_json::Value),
-    Bytes(&'a [u8]),
+    /// Stops going out once the exchange is past its deadline.
+    Bytes(&'a [u8], Instant),
 }
 
-/// Whether a failed request certainly never left this Mac.
-fn never_left(kind: ureq::ErrorKind) -> bool {
-    use ureq::ErrorKind as E;
-    matches!(
-        kind,
-        E::Dns
-            | E::ConnectionFailed
-            | E::InvalidUrl
-            | E::UnknownScheme
-            | E::InsecureRequestHttpsOnly
-            | E::InvalidProxyUrl
-            | E::ProxyConnect
-            | E::ProxyUnauthorized
-    )
+/// Reads from `inner` until `until`, then fails as timed out.
+struct Within<R> {
+    inner: R,
+    until: Instant,
+}
+
+impl<R: std::io::Read> std::io::Read for Within<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if Instant::now() >= self.until {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "the exchange took too long",
+            ));
+        }
+        self.inner.read(buf)
+    }
+}
+
+/// A Gmail request, kept whole so that it can be made again: with a renewed token, or after
+/// a pause when Gmail asks for one. Only a GET follows redirects: following one with a write
+/// would send it again, elsewhere.
+#[derive(Clone, Debug)]
+struct Call {
+    method: Method,
+    url: String,
+    query: Vec<(String, String)>,
+    headers: Vec<(&'static str, String)>,
+    /// The whole exchange, body included. Without one only the agent's stall timeouts apply.
+    timeout: Option<Duration>,
+}
+
+impl Call {
+    fn new(method: Method, url: &str) -> Self {
+        Call {
+            method,
+            url: url.to_string(),
+            query: Vec::new(),
+            headers: Vec::new(),
+            timeout: None,
+        }
+    }
+
+    fn get(url: &str) -> Self {
+        Call::new(Method::GET, url)
+    }
+
+    fn post(url: &str) -> Self {
+        Call::new(Method::POST, url)
+    }
+
+    fn put(url: &str) -> Self {
+        Call::new(Method::PUT, url)
+    }
+
+    fn delete(url: &str) -> Self {
+        Call::new(Method::DELETE, url)
+    }
+
+    fn query(mut self, name: &str, value: &str) -> Self {
+        self.query.push((name.to_string(), value.to_string()));
+        self
+    }
+
+    fn set(mut self, name: &'static str, value: &str) -> Self {
+        self.headers.push((name, value.to_string()));
+        self
+    }
+
+    fn timeout(mut self, timeout: Duration) -> Self {
+        self.timeout = Some(timeout);
+        self
+    }
+
+    /// The request as `agent` makes it, carrying `body`.
+    fn request<B: ureq::AsSendBody>(
+        &self,
+        agent: &ureq::Agent,
+        body: B,
+    ) -> Result<ureq::http::Request<B>, ureq::Error> {
+        let mut url = url::Url::parse(&self.url).map_err(|e| ureq::Error::BadUri(e.to_string()))?;
+        if !self.query.is_empty() {
+            url.query_pairs_mut().extend_pairs(&self.query);
+        }
+        let mut request = ureq::http::Request::builder()
+            .method(self.method.clone())
+            .uri(url.as_str());
+        for (name, value) in &self.headers {
+            request = request.header(*name, value);
+        }
+        let mut config = agent.configure_request(request.body(body)?);
+        if let Some(timeout) = self.timeout {
+            config = config.timeout_global(Some(timeout));
+        }
+        if self.method != Method::GET {
+            config = config.max_redirects(0);
+        }
+        Ok(config.build())
+    }
+}
+
+/// What came of a request. Gmail's refusals (400 and over) come with their body.
+enum Outcome {
+    Answered(Response),
+    Refused(u16, Response),
+    Failed(ureq::Error),
+}
+
+impl From<Result<Response, ureq::Error>> for Outcome {
+    fn from(result: Result<Response, ureq::Error>) -> Self {
+        match result {
+            Ok(response) if response.status().as_u16() >= 400 => {
+                Outcome::Refused(response.status().as_u16(), response)
+            }
+            Ok(response) => Outcome::Answered(response),
+            Err(error) => Outcome::Failed(error),
+        }
+    }
+}
+
+impl Outcome {
+    /// A refusal's body, as text.
+    fn text(mut response: Response) -> String {
+        response.body_mut().read_to_string().unwrap_or_default()
+    }
+}
+
+/// Makes `call` on `agent` with what it carries. Each connect, read and write may stall for
+/// the agent's timeouts; a body stops at its deadline as well.
+fn exchange(agent: &ureq::Agent, call: &Call, payload: Payload<'_>) -> Outcome {
+    let result = match payload {
+        Payload::None => call
+            .request(agent, ())
+            .and_then(|request| agent.run(request)),
+        Payload::Bytes(bytes, until) => {
+            let mut body = Within {
+                inner: bytes,
+                until,
+            };
+            // The reader alone is not enough: a write into full socket buffers waits for
+            // them to drain, past any deadline the reader checks between writes.
+            let left = until.saturating_duration_since(Instant::now());
+            call.clone()
+                .set("Content-Length", &bytes.len().to_string())
+                .request(agent, SendBody::from_reader(&mut body))
+                .map(|request| {
+                    agent
+                        .configure_request(request)
+                        .timeout_send_body(Some(left))
+                        .build()
+                })
+                .and_then(|request| agent.run(request))
+        }
+    };
+    Outcome::from(result)
+}
+
+/// Gmail's requests, where each step (connect, read, write) times out on its own: a slow
+/// link that keeps moving is not a dead one. No connection is kept for the next request:
+/// one the server closed meanwhile would fail a send that never left as one that may have.
+fn agent() -> &'static ureq::Agent {
+    static AGENT: OnceLock<ureq::Agent> = OnceLock::new();
+    AGENT.get_or_init(|| stalling_after(HTTP_TIMEOUT))
+}
+
+fn stalling_after(stall: Duration) -> ureq::Agent {
+    crate::net::agent(crate::net::Settings {
+        connect: Some(stall),
+        read_stall: Some(stall),
+        write_stall: Some(stall),
+        keep_connections: false,
+        ..crate::net::Settings::default()
+    })
+}
+
+/// When an exchange that uploads `sent` bytes, starting now, has to be over.
+fn exchange_deadline(sent: usize) -> Instant {
+    Instant::now() + exchange_timeout(sent)
+}
+
+/// How long an exchange that uploads `sent` bytes may take in all.
+fn exchange_timeout(sent: usize) -> Duration {
+    EXCHANGE_TIMEOUT + Duration::from_secs(sent as u64 / SLOWEST_UPLOAD)
+}
+
+/// A reply's body, refused past `REPLY_LIMIT` or once the exchange is past `until`.
+fn read_reply(response: Response, until: Instant) -> Result<Vec<u8>> {
+    let body = Within {
+        inner: response.into_body().into_reader(),
+        until,
+    };
+    crate::net::read_capped(body, REPLY_LIMIT)?
+        .ok_or_else(|| anyhow!("Gmail's reply was too large to read"))
 }
 
 /// Permanent deletion needs a permission this sign-in does not have yet.
@@ -99,6 +318,8 @@ pub struct Config {
     client_id: String,
     /// A desktop client's secret. An iOS client has none.
     client_secret: Option<String>,
+    /// Where tokens are asked for: Google's, or a local fake in tests.
+    token_url: String,
 }
 
 impl Config {
@@ -111,6 +332,7 @@ impl Config {
         Some(Self {
             client_id,
             client_secret: Some(client_secret),
+            token_url: TOKEN_URL.to_string(),
         })
     }
 
@@ -127,6 +349,7 @@ impl Config {
                 .map(str::trim)
                 .filter(|secret| !secret.is_empty())
                 .map(String::from),
+            token_url: TOKEN_URL.to_string(),
         })
     }
 
@@ -211,6 +434,26 @@ pub fn forget_refresh_token(account: &str) {
     }
 }
 
+/// Tells Google the sign-in is over, so a copy of the token taken earlier stops working.
+/// Blocking; best effort.
+pub fn revoke(refresh_token: &str) {
+    if revoke_at(REVOKE_URL, refresh_token).is_err() {
+        eprintln!("nimbra: Google did not confirm the sign-out; the sign-in is removed here");
+    }
+}
+
+fn revoke_at(url: &str, token: &str) -> Result<()> {
+    let response = crate::net::post(agent(), url)
+        .config()
+        .timeout_global(Some(Duration::from_secs(10)))
+        .build()
+        .send_form([("token", token)]);
+    match Outcome::from(response) {
+        Outcome::Answered(response) if response.status().is_success() => Ok(()),
+        _ => bail!("the sign-in could not be revoked"),
+    }
+}
+
 // ------------------------------------------------------------------ oauth
 
 pub(crate) fn random_token() -> Result<String> {
@@ -228,27 +471,57 @@ struct TokenResponse {
     access_token: String,
     expires_in: u64,
     refresh_token: Option<String>,
+    /// What this sign-in was granted, space separated: a user can untick some of what was
+    /// asked on Google's consent screen.
+    #[serde(default)]
+    scope: Option<String>,
 }
 
-fn token_request(form: &[(&str, &str)]) -> Result<TokenResponse> {
-    match ureq::post(TOKEN_URL).timeout(HTTP_TIMEOUT).send_form(form) {
-        Ok(response) => response.into_json().context("reading Google's token reply"),
-        Err(ureq::Error::Status(code, response)) => {
+/// The scopes a token reply says were granted.
+fn granted_of(reply: &TokenResponse) -> Vec<String> {
+    reply
+        .scope
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .map(str::to_string)
+        .collect()
+}
+
+fn token_request(url: &str, form: &[(&str, &str)]) -> Result<TokenResponse> {
+    let response = crate::net::post(agent(), url)
+        .config()
+        .timeout_global(Some(HTTP_TIMEOUT))
+        .build()
+        .send_form(form.iter().copied());
+    match Outcome::from(response) {
+        Outcome::Answered(response) if response.status().is_redirection() => {
+            bail!(
+                "Google sent the sign-in elsewhere ({})",
+                response.status().as_u16()
+            )
+        }
+        Outcome::Answered(mut response) => response
+            .body_mut()
+            .read_json()
+            .context("reading Google's token reply"),
+        Outcome::Refused(code, mut response) => {
             #[derive(Deserialize, Default)]
             struct OAuthError {
                 #[serde(default)]
                 error: String,
             }
-            let error = response.into_json::<OAuthError>().unwrap_or_default().error;
+            let error = response
+                .body_mut()
+                .read_json::<OAuthError>()
+                .unwrap_or_default()
+                .error;
             if error == "invalid_grant" {
-                return Err(SignedOut {
-                    account: String::new(),
-                }
-                .into());
+                return Err(SignedOut::unclaimed().into());
             }
             bail!("Google rejected the sign-in ({code} {error})")
         }
-        Err(_) => Err(Offline.into()),
+        Outcome::Failed(_) => Err(Offline.into()),
     }
 }
 
@@ -277,20 +550,23 @@ pub struct Authorization {
 pub struct SignIn {
     listener: TcpListener,
     authorization: Authorization,
+    /// Stops waiting once a newer sign-in starts (`mail::newest_sign_in`).
+    ticket: u64,
 }
 
 impl Authorization {
-    /// The URL to open in the browser, for a sign-in that comes back to `redirect_uri`.
-    /// `full` also asks for permanent deletion (see `FULL_SCOPE`). `expected` is the address
-    /// of the account being signed in to again: the browser is pointed at it, and no other
-    /// is accepted (see `exchange`).
+    /// The URL to open in the browser, for a sign-in that comes back to `redirect_uri`,
+    /// asking for `scopes` (make them with `scopes`). `expected` is the address of the
+    /// account being signed in to again: the browser is pointed at it, and no other is
+    /// accepted (see `exchange`).
     pub fn start(
         config: &Config,
         redirect_uri: &str,
-        full: bool,
+        scopes: &[String],
         expected: Option<&str>,
     ) -> Result<(Self, String)> {
         let redirect_uri = redirect_uri.to_string();
+        let scope = scopes.join(" ");
         let verifier = random_token()?;
         let state = random_token()?;
         let mut url = url::Url::parse_with_params(
@@ -299,7 +575,7 @@ impl Authorization {
                 ("client_id", config.client_id.as_str()),
                 ("redirect_uri", redirect_uri.as_str()),
                 ("response_type", "code"),
-                ("scope", if full { FULL_SCOPE } else { SCOPE }),
+                ("scope", scope.as_str()),
                 ("include_granted_scopes", "true"),
                 ("code_challenge", pkce_challenge(&verifier).as_str()),
                 ("code_challenge_method", "S256"),
@@ -338,11 +614,13 @@ impl Authorization {
         ];
         form.extend(config.fields());
         form.push(("redirect_uri", &self.redirect_uri));
-        let tokens = token_request(&form)?;
+        let tokens = token_request(&config.token_url, &form)?;
+        let granted = granted_of(&tokens);
         let refresh = tokens
             .refresh_token
             .ok_or_else(|| anyhow!("Google did not return a long-lived sign-in"))?;
         let client = Client::new(config.clone(), refresh.clone(), account.to_string());
+        *locked(&client.granted) = granted;
         client.remember(tokens.access_token, tokens.expires_in);
         // The browser lets any Google account be picked. Another one's sign-in saved as this
         // account's would send from it, and delete this one's mail kept here as someone
@@ -359,19 +637,24 @@ impl Authorization {
 }
 
 impl SignIn {
-    /// Starts listening and returns the URL to open in the user's browser. `full` and
+    /// Starts listening and returns the URL to open in the user's browser. `scopes` and
     /// `expected` are as for `Authorization::start`.
-    pub fn start(config: &Config, full: bool, expected: Option<&str>) -> Result<(Self, String)> {
+    pub fn start(
+        config: &Config,
+        scopes: &[String],
+        expected: Option<&str>,
+    ) -> Result<(Self, String)> {
         // Loopback only, on a port picked by the OS.
         let listener =
             TcpListener::bind(("127.0.0.1", 0)).context("opening a local port for sign-in")?;
         listener.set_nonblocking(true)?;
         let redirect_uri = format!("http://127.0.0.1:{}", listener.local_addr()?.port());
-        let (authorization, url) = Authorization::start(config, &redirect_uri, full, expected)?;
+        let (authorization, url) = Authorization::start(config, &redirect_uri, scopes, expected)?;
         Ok((
             Self {
                 listener,
                 authorization,
+                ticket: newest_sign_in(),
             },
             url,
         ))
@@ -389,6 +672,9 @@ impl SignIn {
         loop {
             if Instant::now() > deadline {
                 bail!("Sign-in timed out. Please try again.");
+            }
+            if !crate::mail::still_newest(self.ticket) {
+                bail!(crate::mail::Replaced);
             }
             let stream = match self.listener.accept() {
                 Ok((stream, _)) => stream,
@@ -486,6 +772,8 @@ pub struct Client {
     rows: Mutex<HashMap<(String, bool), (String, Summary)>>,
     /// Where the newest of them are kept over a relaunch: the account's encrypted store.
     rows_kept_in: Mutex<Option<Arc<Store>>>,
+    /// The scopes this sign-in has, as Google last said (at sign-in, or a renewal).
+    granted: Mutex<Vec<String>>,
 }
 
 impl Client {
@@ -498,7 +786,13 @@ impl Client {
             writes: AtomicU64::new(0),
             rows: Mutex::new(HashMap::new()),
             rows_kept_in: Mutex::new(None),
+            granted: Mutex::new(Vec::new()),
         }
+    }
+
+    /// The scopes this sign-in has, once Google has said (empty before).
+    pub fn granted(&self) -> Vec<String> {
+        locked(&self.granted).clone()
     }
 
     fn remember(&self, access_token: String, expires_in: u64) {
@@ -510,28 +804,29 @@ impl Client {
     /// The account's Google profile photo, downloaded (about 128 px). It is only ever
     /// fetched from Google's own image host, over HTTPS.
     pub fn profile_photo(&self) -> Result<Photo> {
-        let people = ureq::get(PEOPLE_ME)
+        let people = Call::get(PEOPLE_ME)
             .query("personFields", "photos")
             .query("sources", "READ_SOURCE_TYPE_PROFILE")
             .timeout(HTTP_TIMEOUT);
         match self.authorized(&people, Payload::None)? {
-            Ok(response) => {
-                let person: ProfilePhotos = response.into_json()?;
+            Outcome::Answered(mut response) => {
+                let person: ProfilePhotos = response.body_mut().read_json()?;
                 return match own_photo(&person.photos).and_then(photo_link) {
                     Some(link) => Ok(photo_bytes(&link)?.map_or(Photo::NoPhoto, Photo::Image)),
                     None => Ok(Photo::NoPhoto),
                 };
             }
             // Not turned on in the Cloud project, or not for this sign-in: the basic profile.
-            Err(ureq::Error::Status(400..=499, _)) => {}
-            Err(error) => return Err(error.into()),
+            Outcome::Refused(400..=499, _) => {}
+            Outcome::Refused(code, _) => bail!("Google's profile answered {code}"),
+            Outcome::Failed(error) => return Err(error.into()),
         }
-        let response =
-            self.authorized(&ureq::get(USERINFO).timeout(HTTP_TIMEOUT), Payload::None)?;
-        let info: serde_json::Value = match response {
-            Ok(response) => response.into_json()?,
-            Err(ureq::Error::Status(401 | 403, _)) => return Ok(Photo::NotAllowed),
-            Err(error) => return Err(error.into()),
+        let userinfo = Call::get(USERINFO).timeout(HTTP_TIMEOUT);
+        let info: serde_json::Value = match self.authorized(&userinfo, Payload::None)? {
+            Outcome::Answered(mut response) => response.body_mut().read_json()?,
+            Outcome::Refused(401 | 403, _) => return Ok(Photo::NotAllowed),
+            Outcome::Refused(code, _) => bail!("Google's profile answered {code}"),
+            Outcome::Failed(error) => return Err(error.into()),
         };
         let link = info.get("picture").and_then(|p| p.as_str());
         let Some(link) = link.and_then(photo_link) else {
@@ -541,10 +836,7 @@ impl Client {
     }
 
     fn signed_out(&self) -> anyhow::Error {
-        SignedOut {
-            account: self.account.clone(),
-        }
-        .into()
+        SignedOut::of(&self.account).into()
     }
 
     fn access_token(&self) -> Result<String> {
@@ -558,13 +850,25 @@ impl Client {
             ("refresh_token", self.refresh_token.as_str()),
         ];
         form.extend(self.config.fields());
-        let tokens = token_request(&form).map_err(|e| {
+        let tokens = token_request(&self.config.token_url, &form).map_err(|e| {
             if !e.is::<SignedOut>() {
                 return e;
             }
-            forget_refresh_token(&self.account);
-            self.signed_out()
+            match stored_refresh_token(&self.account) {
+                // Signed in again since this client was made: that sign-in has not ended.
+                Ok(Some(stored)) if stored != self.refresh_token => {
+                    anyhow!("The sign-in changed meanwhile. Try again.")
+                }
+                Ok(Some(_)) => {
+                    forget_refresh_token(&self.account);
+                    self.signed_out()
+                }
+                _ => self.signed_out(),
+            }
         })?;
+        if tokens.scope.is_some() {
+            *locked(&self.granted) = granted_of(&tokens);
+        }
         self.remember(tokens.access_token.clone(), tokens.expires_in);
         Ok(tokens.access_token)
     }
@@ -572,28 +876,20 @@ impl Client {
     /// Makes a request with the access token. A refused token is renewed and the request
     /// made once more (refused, so Gmail did nothing with it). Whether the sign-in itself
     /// has ended only the renewal can say: see `access_token`.
-    fn authorized(
-        &self,
-        request: &ureq::Request,
-        payload: Payload<'_>,
-    ) -> Result<Result<ureq::Response, ureq::Error>> {
+    fn authorized(&self, call: &Call, payload: Payload<'_>) -> Result<Outcome> {
         let mut renewed = false;
         loop {
             let token = self.access_token()?;
-            let call = request
+            let signed = call
                 .clone()
                 .set("Authorization", &format!("Bearer {token}"));
-            let result = match payload {
-                Payload::None => call.call(),
-                Payload::Json(value) => call.send_json(value),
-                Payload::Bytes(bytes) => call.send_bytes(bytes),
-            };
-            if renewed || !matches!(result, Err(ureq::Error::Status(401, _))) {
+            let outcome = exchange(agent(), &signed, payload);
+            if renewed || !matches!(outcome, Outcome::Refused(401, _)) {
                 // Whatever the answer: a write with a lost one may have been carried out.
-                if request.method() != "GET" {
+                if call.method != Method::GET {
                     self.writes.fetch_add(1, Ordering::Relaxed);
                 }
-                return Ok(result);
+                return Ok(outcome);
             }
             self.forget_access(&token);
             renewed = true;
@@ -610,20 +906,26 @@ impl Client {
 
     fn send<T: serde::de::DeserializeOwned>(
         &self,
-        request: ureq::Request,
+        mut call: Call,
         body: Option<serde_json::Value>,
     ) -> Result<T> {
+        let body = body.map(|body| serde_json::to_vec(&body)).transpose()?;
+        let until = exchange_deadline(body.as_ref().map_or(0, Vec::len));
+        if body.is_some() {
+            call = call.set("Content-Type", "application/json");
+        }
         // Gmail limits how many requests a user may make per minute. When it says so,
         // wait a little and try again (three times, waiting longer each time).
         let mut wait = Duration::from_millis(1500);
         let mut attempt = 0;
         loop {
-            let result = self.authorized(
-                &request.clone().timeout(HTTP_TIMEOUT),
-                body.as_ref().map_or(Payload::None, Payload::Json),
+            let outcome = self.authorized(
+                &call,
+                body.as_deref()
+                    .map_or(Payload::None, |body| Payload::Bytes(body, until)),
             )?;
-            if let Err(ureq::Error::Status(code @ (403 | 429), response)) = result {
-                let text = response.into_string().unwrap_or_default();
+            if let Outcome::Refused(code @ (403 | 429), response) = outcome {
+                let text = Outcome::text(response);
                 if attempt < 3 && is_rate_limited(code, &text) {
                     std::thread::sleep(wait);
                     wait *= 2;
@@ -634,18 +936,16 @@ impl Client {
             }
             // Gmail answers "204 No Content" (an empty body) when a filtered list has
             // nothing in it, such as no unread mail. That is an empty object, not an error.
-            let text = self
-                .finish(result)?
-                .into_string()
+            let reply = read_reply(self.finish(outcome)?, until)
                 .context("reading Gmail's reply")
                 .context(MayHaveArrived)?;
-            let text = if text.trim().is_empty() {
-                "{}"
+            let reply = if reply.trim_ascii().is_empty() {
+                b"{}"
             } else {
-                text.as_str()
+                reply.as_slice()
             };
             // Accepted, so it was carried out, whatever is wrong with the answer.
-            return serde_json::from_str(text)
+            return serde_json::from_slice(reply)
                 .context("reading Gmail's reply")
                 .context(MayHaveArrived);
         }
@@ -655,7 +955,7 @@ impl Client {
     /// (Gmail's media upload, needed for messages with attachments).
     fn upload<T: serde::de::DeserializeOwned>(
         &self,
-        request: ureq::Request,
+        call: Call,
         metadata: serde_json::Value,
         raw: &[u8],
     ) -> Result<T> {
@@ -666,34 +966,36 @@ impl Client {
         .into_bytes();
         body.extend_from_slice(raw);
         body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
-        let request = request
-            .query("uploadType", "multipart")
-            .timeout(Duration::from_secs(180))
-            .set(
-                "Content-Type",
-                &format!("multipart/related; boundary={boundary}"),
-            );
-        let result = self.authorized(&request, Payload::Bytes(&body))?;
-        self.finish(result)?
-            .into_json()
+        let until = exchange_deadline(body.len());
+        let call = call.query("uploadType", "multipart").set(
+            "Content-Type",
+            &format!("multipart/related; boundary={boundary}"),
+        );
+        let outcome = self.authorized(&call, Payload::Bytes(&body, until))?;
+        read_reply(self.finish(outcome)?, until)
+            .and_then(|reply| Ok(serde_json::from_slice(&reply)?))
             .context("reading Gmail's reply")
             .context(MayHaveArrived)
     }
 
-    /// Turns a ureq result into the response or a readable error.
-    fn finish(&self, result: Result<ureq::Response, ureq::Error>) -> Result<ureq::Response> {
-        match result {
-            Ok(response) => Ok(response),
+    /// Turns an outcome into the response or a readable error.
+    fn finish(&self, outcome: Outcome) -> Result<Response> {
+        match outcome {
+            // A write sent elsewhere: Gmail had it, and what it did with it is unknown.
+            Outcome::Answered(response) if response.status().is_redirection() => Err(anyhow!(
+                "Gmail sent the request elsewhere ({}).",
+                response.status().as_u16()
+            )
+            .context(MayHaveArrived)),
+            Outcome::Answered(response) => Ok(response),
             // Refused with a new token as well. The sign-in just gave that token, so this
             // is Gmail's trouble, and no reason to sign out and delete anything.
-            Err(ureq::Error::Status(401, _)) => Err(anyhow!(
+            Outcome::Refused(401, _) => Err(anyhow!(
                 "Gmail did not accept the request. Try again in a moment."
             )),
-            Err(ureq::Error::Status(code, response)) => {
-                Err(api_error(code, &response.into_string().unwrap_or_default()))
-            }
-            Err(error) if never_left(error.kind()) => Err(Offline.into()),
-            Err(_) => Err(anyhow::Error::new(Offline).context(MayHaveArrived)),
+            Outcome::Refused(code, response) => Err(api_error(code, &Outcome::text(response))),
+            Outcome::Failed(error) if crate::net::never_left(&error) => Err(Offline.into()),
+            Outcome::Failed(_) => Err(anyhow::Error::new(Offline).context(MayHaveArrived)),
         }
     }
 
@@ -725,10 +1027,7 @@ impl Client {
             return;
         };
         let taken = store.snapshot();
-        let mut kept: Vec<KeptRow> = self
-            .rows
-            .lock()
-            .unwrap()
+        let mut kept: Vec<KeptRow> = locked(&self.rows)
             .iter()
             .map(|((id, recipient), (version, row))| {
                 (id.clone(), *recipient, version.clone(), row.clone())
@@ -781,7 +1080,7 @@ impl Client {
             email_address: String,
             history_id: String,
         }
-        let profile: Profile = self.send(ureq::get(&format!("{API}/profile")), None)?;
+        let profile: Profile = self.send(Call::get(&format!("{API}/profile")), None)?;
         Ok((profile.email_address, profile.history_id))
     }
 
@@ -829,7 +1128,7 @@ impl Client {
         let mut changes = Changes::default();
         let mut token: Option<String> = None;
         for _ in 0..HISTORY_PAGES {
-            let mut request = ureq::get(&format!("{API}/history"))
+            let mut request = Call::get(&format!("{API}/history"))
                 .query("startHistoryId", start)
                 .query("maxResults", "500");
             if let Some(token) = &token {
@@ -948,7 +1247,7 @@ impl Client {
         page: Option<&str>,
     ) -> Result<Listing> {
         let mut request =
-            ureq::get(&format!("{API}/threads")).query("maxResults", &limit.to_string());
+            Call::get(&format!("{API}/threads")).query("maxResults", &limit.to_string());
         if let Some(page) = page {
             if page.len() > 512 || !page.chars().all(|c| c.is_ascii_graphic()) {
                 bail!("unexpected page token");
@@ -1003,7 +1302,7 @@ impl Client {
             bail!("unexpected thread id");
         }
         let thread: Thread = self.send(
-            ureq::get(&format!("{API}/threads/{id}"))
+            Call::get(&format!("{API}/threads/{id}"))
                 .query("format", "metadata")
                 .query("metadataHeaders", "From")
                 .query("metadataHeaders", "To")
@@ -1012,67 +1311,7 @@ impl Client {
                 .query("metadataHeaders", "Authentication-Results"),
             None,
         )?;
-        let first = thread.messages.first();
-        let last = thread.messages.last();
-        // Who the row names: the first recipient is enough for a list row.
-        let named = last
-            .map(|m| {
-                if recipient {
-                    m.header("To").split(',').next().unwrap_or("")
-                } else {
-                    m.header("From")
-                }
-            })
-            .unwrap_or("");
-        Ok(Summary {
-            id: thread.id,
-            sender: sender_name(named),
-            sender_address: address_of(named),
-            // Gmail lists a message's headers top down: the first is Google's own.
-            brand_domain: last.filter(|_| !recipient).and_then(|m| {
-                crate::mail::dmarc_domain(
-                    m.header("Authentication-Results"),
-                    &address_of(m.header("From")),
-                )
-            }),
-            subject: first
-                .map(|m| m.header("Subject").trim().to_string())
-                .filter(|s| !s.is_empty())
-                .unwrap_or_else(|| "(no subject)".to_string()),
-            snippet: last
-                .map(|m| decode_entities(&m.snippet))
-                .unwrap_or_default(),
-            timestamp_ms: last.map(|m| m.timestamp_ms()).unwrap_or(0),
-            message_count: thread.messages.len(),
-            unread: thread
-                .messages
-                .iter()
-                .any(|m| m.label_ids.iter().any(|l| l == "UNREAD")),
-            starred: thread
-                .messages
-                .iter()
-                .any(|m| m.label_ids.iter().any(|l| l == "STARRED")),
-            labels: {
-                let mut labels: Vec<String> = Vec::new();
-                for label in thread.messages.iter().flat_map(|m| &m.label_ids) {
-                    if !labels.contains(label) {
-                        labels.push(label.clone());
-                    }
-                }
-                labels
-            },
-            message_labels: thread
-                .messages
-                .iter()
-                .map(|m| m.label_ids.clone())
-                .collect(),
-            senders: thread
-                .messages
-                .iter()
-                .map(|m| address_of(m.header("From")).to_lowercase())
-                .collect(),
-            people: thread.messages.iter().map(met).collect(),
-        })
+        Ok(summary_of(thread, recipient))
     }
 
     /// A page of the newest messages' people: in Sent, or of what came in that a person
@@ -1095,7 +1334,7 @@ impl Client {
             id: String,
         }
         let mut request =
-            ureq::get(&format!("{API}/messages")).query("maxResults", &PEOPLE_PAGE.to_string());
+            Call::get(&format!("{API}/messages")).query("maxResults", &PEOPLE_PAGE.to_string());
         if let Some(page) = page {
             if page.len() > 512 || !page.chars().all(|c| c.is_ascii_graphic()) {
                 bail!("unexpected page token");
@@ -1129,7 +1368,7 @@ impl Client {
                     for (id, slot) in ids.iter().zip(out) {
                         *slot = Some(
                             self.send(
-                                ureq::get(&format!("{API}/messages/{id}"))
+                                Call::get(&format!("{API}/messages/{id}"))
                                     .query("format", "metadata")
                                     .query("metadataHeaders", "From")
                                     .query("metadataHeaders", "To")
@@ -1164,7 +1403,7 @@ impl Client {
             bail!("unexpected thread id");
         }
         let thread: Thread = self.send(
-            ureq::get(&format!("{API}/threads/{id}")).query("format", "full"),
+            Call::get(&format!("{API}/threads/{id}")).query("format", "full"),
             None,
         )?;
         let mut messages: Vec<Message> = thread
@@ -1206,50 +1445,46 @@ impl Client {
         // so the original view can show them without any network access.
         for (message, raw) in messages.iter_mut().zip(&thread.messages) {
             if let (Some(html), Some(payload)) = (message.html.as_mut(), raw.payload.as_ref())
-                && html.contains("cid:")
+                && let Some(inlined) = self.inline_images(html, payload, &raw.id)
             {
-                self.inline_images(html, payload, &raw.id);
+                *html = inlined;
             }
         }
         Ok(messages)
     }
 
-    /// Replaces `cid:` image links in `html` with the image data from the message's parts.
-    fn inline_images(&self, html: &mut String, payload: &Part, message_id: &str) {
-        let mut budget = crate::mail::INLINE_IMAGE_BUDGET;
+    /// `html` with its `cid:` image links replaced by the images among the message's parts.
+    fn inline_images(&self, html: &str, payload: &Part, message_id: &str) -> Option<String> {
         let mut parts = Vec::new();
         collect_parts(payload, &mut parts);
+        let mut images: HashMap<String, (String, &Part)> = HashMap::new();
         for part in parts {
-            let Some(cid) = part
-                .header("Content-ID")
-                .map(|v| v.trim().trim_matches(['<', '>']).to_string())
-                .filter(|cid| !cid.is_empty())
-            else {
+            let Some(cid) = part.header("Content-ID").and_then(mime::content_id) else {
                 continue;
             };
             let mime = part.mime_type.to_ascii_lowercase();
-            if !matches!(
-                mime.as_str(),
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            ) {
-                continue;
-            }
-            if !html.contains(&format!("cid:{cid}")) {
-                continue;
-            }
-            let bytes = match decode_part(part) {
-                Some(bytes) => Some(bytes),
-                None => part
-                    .body
-                    .as_ref()
-                    .and_then(|b| b.attachment_id.as_deref())
-                    .and_then(|att| self.download(message_id, att).ok()),
-            };
-            let Some(bytes) = bytes else { continue };
-            if !crate::mail::inline_image(html, &cid, &mime, &bytes, &mut budget) {
-                break;
+            if mime::is_inline_image(&mime) {
+                images.entry(cid).or_insert((mime, part));
             }
         }
+        inline_cid_images(html, &images, |_, (mime, part), room| {
+            let bytes = match decode_part(part) {
+                Some(bytes) => bytes,
+                None => {
+                    let body = part.body.as_ref()?;
+                    // Downloaded only when it fits in what is left.
+                    if mime::base64_len(usize::try_from(body.size).ok()?) > room {
+                        return None;
+                    }
+                    self.download(message_id, body.attachment_id.as_deref()?)
+                        .ok()?
+                }
+            };
+            Some(Embedded {
+                mime: mime.clone(),
+                bytes: bytes.into(),
+            })
+        })
     }
 
     /// Downloads one attachment's bytes.
@@ -1263,7 +1498,7 @@ impl Client {
             bail!("unexpected attachment id");
         }
         let body: Body = self.send(
-            ureq::get(&format!(
+            Call::get(&format!(
                 "{API}/messages/{message_id}/attachments/{attachment_id}"
             )),
             None,
@@ -1300,13 +1535,13 @@ impl Client {
                 // Trash also takes a thread out of the inbox, and untrash does not put it
                 // back: restore it to the inbox as a second step.
                 self.send::<serde_json::Value>(
-                    ureq::post(&format!("{API}/threads/{id}/untrash")),
+                    Call::post(&format!("{API}/threads/{id}/untrash")),
                     Some(serde_json::json!({})),
                 )?;
                 labels(&["INBOX"], &[])
             }
         };
-        self.send::<serde_json::Value>(ureq::post(&format!("{API}/threads/{id}/{action}")), body)?;
+        self.send::<serde_json::Value>(Call::post(&format!("{API}/threads/{id}/{action}")), body)?;
         Ok(())
     }
 
@@ -1328,7 +1563,7 @@ impl Client {
             thread_id: String,
         }
         let listing: Listing = self.send(
-            ureq::get(&format!("{API}/drafts")).query("maxResults", "100"),
+            Call::get(&format!("{API}/drafts")).query("maxResults", "100"),
             None,
         )?;
         let id = listing
@@ -1352,7 +1587,7 @@ impl Client {
         }
         let id = id.to_string();
         let full: Full = self.send(
-            ureq::get(&format!("{API}/drafts/{id}")).query("format", "full"),
+            Call::get(&format!("{API}/drafts/{id}")).query("format", "full"),
             None,
         )?;
         let message = &full.message;
@@ -1377,7 +1612,7 @@ impl Client {
                 .as_ref()
                 .and_then(|payload| find_part(payload, "text/html"))
                 .and_then(decode_part)
-                .filter(|bytes| bytes.len() <= 2 * 1024 * 1024)
+                .filter(|bytes| bytes.len() <= mime::MAX_HTML_BYTES)
                 .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()),
             reply: is_message_id(&in_reply_to).then(|| ReplyTo {
                 thread_id: thread_id.to_string(),
@@ -1411,8 +1646,8 @@ impl Client {
                 message["threadId"] = thread_id.clone().into();
             }
             let request = match id {
-                Some(id) => ureq::put(&format!("{UPLOAD}/drafts/{id}")),
-                None => ureq::post(&format!("{UPLOAD}/drafts")),
+                Some(id) => Call::put(&format!("{UPLOAD}/drafts/{id}")),
+                None => Call::post(&format!("{UPLOAD}/drafts")),
             };
             self.upload(request, serde_json::json!({ "message": message }), &raw)?
         } else {
@@ -1421,8 +1656,8 @@ impl Client {
                 message["threadId"] = thread_id.clone().into();
             }
             let request = match id {
-                Some(id) => ureq::put(&format!("{API}/drafts/{id}")),
-                None => ureq::post(&format!("{API}/drafts")),
+                Some(id) => Call::put(&format!("{API}/drafts/{id}")),
+                None => Call::post(&format!("{API}/drafts")),
             };
             self.send(request, Some(serde_json::json!({ "message": message })))?
         };
@@ -1469,7 +1704,7 @@ impl Client {
             bail!("unexpected draft id");
         }
         self.send::<serde_json::Value>(
-            ureq::post(&format!("{API}/drafts/send")),
+            Call::post(&format!("{API}/drafts/send")),
             Some(serde_json::json!({ "id": id })),
         )
         .map_err(while_sending)?;
@@ -1481,11 +1716,11 @@ impl Client {
         if !is_draft_id(id) {
             bail!("unexpected draft id");
         }
-        let result = self.authorized(
-            &ureq::delete(&format!("{API}/drafts/{id}")).timeout(HTTP_TIMEOUT),
+        let outcome = self.authorized(
+            &Call::delete(&format!("{API}/drafts/{id}")).timeout(HTTP_TIMEOUT),
             Payload::None,
         )?;
-        self.finish(result)?;
+        self.finish(outcome)?;
         Ok(())
     }
 
@@ -1504,7 +1739,7 @@ impl Client {
                 metadata["threadId"] = thread_id.into();
             }
             self.upload::<serde_json::Value>(
-                ureq::post(&format!("{UPLOAD}/messages/send")),
+                Call::post(&format!("{UPLOAD}/messages/send")),
                 metadata,
                 &raw,
             )
@@ -1514,7 +1749,7 @@ impl Client {
             if let Some(thread_id) = thread_id {
                 body["threadId"] = thread_id.into();
             }
-            self.send::<serde_json::Value>(ureq::post(&format!("{API}/messages/send")), Some(body))
+            self.send::<serde_json::Value>(Call::post(&format!("{API}/messages/send")), Some(body))
                 .map_err(while_sending)?;
         }
         Ok(())
@@ -1525,7 +1760,7 @@ impl Client {
         if !is_id(id) {
             bail!("unexpected thread id");
         }
-        match self.send::<serde_json::Value>(ureq::delete(&format!("{API}/threads/{id}")), None) {
+        match self.send::<serde_json::Value>(Call::delete(&format!("{API}/threads/{id}")), None) {
             Err(error) if error.to_string().to_lowercase().contains("insufficient") => {
                 Err(NeedsFullAccess.into())
             }
@@ -1540,7 +1775,7 @@ impl Client {
             bail!("A label name needs 1 to 100 characters.");
         }
         self.send::<serde_json::Value>(
-            ureq::request("PATCH", &format!("{API}/labels/{id}")),
+            Call::new(Method::PATCH, &format!("{API}/labels/{id}")),
             Some(serde_json::json!({ "name": name })),
         )?;
         Ok(())
@@ -1551,7 +1786,7 @@ impl Client {
         if !is_label_id(id) {
             bail!("unexpected label id");
         }
-        self.send::<serde_json::Value>(ureq::delete(&format!("{API}/labels/{id}")), None)?;
+        self.send::<serde_json::Value>(Call::delete(&format!("{API}/labels/{id}")), None)?;
         Ok(())
     }
 
@@ -1568,7 +1803,7 @@ impl Client {
             bail!("unexpected id");
         }
         self.send::<serde_json::Value>(
-            ureq::post(&format!("{API}/threads/{id}/modify")),
+            Call::post(&format!("{API}/threads/{id}/modify")),
             Some(serde_json::json!({ "addLabelIds": add, "removeLabelIds": remove })),
         )?;
         Ok(())
@@ -1586,7 +1821,7 @@ impl Client {
             bail!("A label name needs 1 to 100 characters.");
         }
         let created: Created = self.send(
-            ureq::post(&format!("{API}/labels")),
+            Call::post(&format!("{API}/labels")),
             Some(serde_json::json!({
                 "name": name,
                 "labelListVisibility": "labelShow",
@@ -1608,7 +1843,7 @@ impl Client {
             bail!("unexpected id");
         }
         self.send::<serde_json::Value>(
-            ureq::post(&format!("{API}/threads/{id}/modify")),
+            Call::post(&format!("{API}/threads/{id}/modify")),
             Some(serde_json::json!({ "addLabelIds": [label_id] })),
         )?;
         Ok(())
@@ -1619,12 +1854,6 @@ impl Client {
     /// the mailboxes here do not list. Total is read for Drafts only (0 elsewhere). A label
     /// that cannot be read is simply left out.
     pub fn counts(&self, label_ids: &[String]) -> std::collections::HashMap<String, (u32, u32)> {
-        #[derive(Deserialize)]
-        #[serde(rename_all = "camelCase")]
-        struct Detail {
-            #[serde(default)]
-            threads_total: u32,
-        }
         let ids: Vec<&String> = label_ids.iter().filter(|id| is_label_id(id)).collect();
         if ids.is_empty() || self.access_token().is_err() {
             return Default::default();
@@ -1636,9 +1865,9 @@ impl Client {
                 scope.spawn(move || {
                     for (id, slot) in ids.iter().zip(out) {
                         *slot = if id.as_str() == "DRAFT" {
-                            self.send::<Detail>(ureq::get(&format!("{API}/labels/{id}")), None)
+                            self.send::<LabelDetail>(Call::get(&format!("{API}/labels/{id}")), None)
                                 .ok()
-                                .map(|d| (0, d.threads_total))
+                                .map(|d| (0, d.threads_total.unwrap_or(0)))
                         } else {
                             self.inbox_unread(id).ok().map(|unread| (unread, 0))
                         };
@@ -1650,6 +1879,16 @@ impl Client {
             .zip(found)
             .filter_map(|(id, counts)| Some((id.clone(), counts?)))
             .collect()
+    }
+
+    /// Every thread in the inbox: Gmail's own count for the label, one request.
+    pub fn inbox_threads(&self) -> Option<u32> {
+        if self.access_token().is_err() {
+            return None;
+        }
+        self.send::<LabelDetail>(Call::get(&format!("{API}/labels/INBOX")), None)
+            .ok()?
+            .threads_total
     }
 
     /// Unread threads in the inbox that carry this label, counted from thread ids (Gmail has
@@ -1665,7 +1904,7 @@ impl Client {
         let mut count = 0u32;
         let mut token: Option<String> = None;
         loop {
-            let mut request = ureq::get(&format!("{API}/threads"))
+            let mut request = Call::get(&format!("{API}/threads"))
                 .query("maxResults", "500")
                 .query("fields", "threads/id,nextPageToken")
                 .query("labelIds", "INBOX")
@@ -1699,7 +1938,7 @@ impl Client {
             #[serde(default, rename = "type")]
             kind: String,
         }
-        let listing: Listing = self.send(ureq::get(&format!("{API}/labels")), None)?;
+        let listing: Listing = self.send(Call::get(&format!("{API}/labels")), None)?;
         let mut labels: Vec<Label> = listing
             .labels
             .into_iter()
@@ -1816,7 +2055,7 @@ impl Provider for Client {
     }
 }
 
-fn category(request: ureq::Request, label: &str) -> ureq::Request {
+fn category(request: Call, label: &str) -> Call {
     request.query("labelIds", "INBOX").query("labelIds", label)
 }
 
@@ -1849,6 +2088,79 @@ fn is_rate_limited(code: u16, body: &str) -> bool {
         ]
         .iter()
         .any(|marker| body.contains(marker))
+}
+
+/// A list row from a thread read in metadata form. `recipient` makes the row about the
+/// latest message's first recipient (Sent and Drafts).
+fn summary_of(thread: Thread, recipient: bool) -> Summary {
+    let first = thread.messages.first();
+    let last = thread.messages.last();
+    // Who the row names: the first recipient is enough for a list row.
+    let named = last
+        .map(|m| {
+            if recipient {
+                m.header("To").split(',').next().unwrap_or("")
+            } else {
+                m.header("From")
+            }
+        })
+        .unwrap_or("");
+    Summary {
+        id: thread.id,
+        sender: sender_name(named),
+        sender_address: address_of(named),
+        // Gmail lists a message's headers top down: the first is Google's own.
+        brand_domain: last.filter(|_| !recipient).and_then(|m| {
+            crate::mail::dmarc_domain(
+                m.header("Authentication-Results"),
+                &address_of(m.header("From")),
+            )
+        }),
+        subject: first
+            .map(|m| crate::mail::shown_header(m.header("Subject")))
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "(no subject)".to_string()),
+        snippet: last
+            .map(|m| decode_entities(&m.snippet))
+            .unwrap_or_default(),
+        timestamp_ms: last.map(|m| m.timestamp_ms()).unwrap_or(0),
+        message_count: thread.messages.len(),
+        unread: thread
+            .messages
+            .iter()
+            .any(|m| m.label_ids.iter().any(|l| l == "UNREAD")),
+        starred: thread
+            .messages
+            .iter()
+            .any(|m| m.label_ids.iter().any(|l| l == "STARRED")),
+        labels: {
+            let mut labels: Vec<String> = Vec::new();
+            for label in thread.messages.iter().flat_map(|m| &m.label_ids) {
+                if !labels.contains(label) {
+                    labels.push(label.clone());
+                }
+            }
+            labels
+        },
+        message_labels: thread
+            .messages
+            .iter()
+            .map(|m| m.label_ids.clone())
+            .collect(),
+        senders: thread
+            .messages
+            .iter()
+            .map(|m| address_of(m.header("From")).to_lowercase())
+            .collect(),
+        people: thread.messages.iter().map(met).collect(),
+    }
+}
+
+/// A label's counts, as `labels.get` has them.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LabelDetail {
+    threads_total: Option<u32>,
 }
 
 /// A readable error from Gmail's error body.
@@ -1927,17 +2239,27 @@ fn own_photo(photos: &[ListedPhoto]) -> Option<&str> {
         .map(|photo| photo.url.as_str())
 }
 
-/// Downloads a photo, without the sign-in: only `photo_link`'s address, and not past
-/// `PHOTO_LIMIT`.
+/// Downloads a photo, without the sign-in: only `photo_link`'s address (never where a
+/// redirect points), and not past `PHOTO_LIMIT`.
 fn photo_bytes(link: &str) -> Result<Option<Vec<u8>>> {
-    use std::io::Read as _;
-    let response = ureq::get(link).timeout(HTTP_TIMEOUT).call()?;
-    let mut bytes = Vec::new();
-    response
-        .into_reader()
-        .take(PHOTO_LIMIT + 1)
-        .read_to_end(&mut bytes)?;
-    Ok((!bytes.is_empty() && bytes.len() as u64 <= PHOTO_LIMIT).then_some(bytes))
+    let response = match Outcome::from(
+        agent()
+            .get(link)
+            .config()
+            .timeout_global(Some(HTTP_TIMEOUT))
+            .max_redirects(0)
+            .build()
+            .call(),
+    ) {
+        Outcome::Answered(response) if response.status().is_redirection() => {
+            bail!("the photo's server pointed elsewhere")
+        }
+        Outcome::Answered(response) => response,
+        Outcome::Refused(code, _) => bail!("the photo's server answered {code}"),
+        Outcome::Failed(error) => return Err(error.into()),
+    };
+    let bytes = crate::net::read_capped(response.into_body().into_reader(), PHOTO_LIMIT)?;
+    Ok(bytes.filter(|bytes| !bytes.is_empty()))
 }
 
 /// The parts that are real attachments: they have a file name and are downloaded
@@ -2123,14 +2445,14 @@ fn body_text(payload: &Part) -> String {
     }
     if let Some(bytes) = find_part(payload, "text/html").and_then(decode_part) {
         let html = String::from_utf8_lossy(&bytes);
-        return html2text::from_read(html_prefix(&html).as_bytes(), 10_000).unwrap_or_default();
+        return crate::rich::text_of_html(html_prefix(&html));
     }
     String::new()
 }
 
 /// As much of an HTML body as is read, as for IMAP mail.
 fn html_prefix(html: &str) -> &str {
-    crate::mail::prefix(html, crate::mail::MAX_HTML_BYTES)
+    mime::prefix(html, mime::MAX_HTML_BYTES)
 }
 
 /// The message as styled blocks: the HTML alternative when it has one (it carries
@@ -2188,12 +2510,47 @@ mod tests {
 
     #[test]
     fn html_past_the_size_cap_is_not_read() {
-        let payload = html_payload(&format!(
-            "{}<p>late</p>",
-            " ".repeat(crate::mail::MAX_HTML_BYTES)
-        ));
+        let payload = html_payload(&format!("{}<p>late</p>", " ".repeat(mime::MAX_HTML_BYTES)));
         let blocks = body_blocks(&payload);
         assert!(blocks.iter().all(|b| !b.text.contains("late")));
+    }
+
+    #[test]
+    fn deeply_nested_html_only_mail_is_read_on_a_small_stack() {
+        let html = format!(
+            "<table><tr><td><div class=\"gmail_quote\">{}x",
+            "<div>".repeat(1_900)
+        );
+        let payload = html_payload(&html);
+        let blocks = std::thread::Builder::new()
+            .stack_size(512 * 1024)
+            .spawn(move || body_blocks(&payload))
+            .unwrap()
+            .join()
+            .expect("reading the message overflowed its stack");
+        assert_eq!(texts(&blocks), ["x"]);
+    }
+
+    fn texts(blocks: &[crate::rich::Block]) -> Vec<&str> {
+        blocks.iter().map(|b| b.text.as_str()).collect()
+    }
+
+    #[test]
+    fn a_panic_under_a_lock_does_not_break_the_client_for_good() {
+        let config = Config {
+            client_id: "id".into(),
+            client_secret: Some("secret".into()),
+            token_url: TOKEN_URL.into(),
+        };
+        let client = Arc::new(Client::new(config, "refresh".into(), String::new()));
+        let held = client.clone();
+        let _ = std::thread::spawn(move || {
+            let _rows = held.rows.lock();
+            panic!("a bug while the rows are held");
+        })
+        .join();
+        assert!(client.rows.is_poisoned());
+        client.forget_rows();
     }
 
     #[test]
@@ -2246,10 +2603,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_request_that_never_left_is_safe_to_send_again() {
-        use ureq::ErrorKind as E;
-        assert!(never_left(E::Dns) && never_left(E::ConnectionFailed));
-        assert!(!never_left(E::Io) && !never_left(E::BadStatus) && !never_left(E::BadHeader));
+    fn an_unclear_failure_is_both_offline_and_maybe_arrived_until_it_is_known_unsent() {
         let unclear = anyhow::Error::new(Offline).context(MayHaveArrived);
         assert!(unclear.is::<Offline>() && unclear.is::<MayHaveArrived>());
         assert!(!before_sending(unclear).is::<MayHaveArrived>());
@@ -2591,6 +2945,37 @@ mod tests {
     }
 
     #[test]
+    fn a_sent_row_is_about_the_latest_first_recipient() {
+        let json = r#"{"id":"t1","messages":[
+            {"snippet":"","labelIds":["SENT"],"internalDate":"1","payload":{"headers":[
+                {"name":"From","value":"Me <me@example.com>"},
+                {"name":"To","value":"Old <old@example.com>"}]}},
+            {"snippet":"","labelIds":["SENT"],"internalDate":"2","payload":{"headers":[
+                {"name":"From","value":"Me <me@example.com>"},
+                {"name":"To","value":"Bo <Bo@Example.org>, cy@example.org"}]}}]}"#;
+        let thread = || serde_json::from_str::<Thread>(json).unwrap();
+        let sent = summary_of(thread(), true);
+        assert_eq!(sent.sender_address.to_lowercase(), "bo@example.org");
+        assert_eq!(sent.sender, "Bo");
+        assert_eq!(summary_of(thread(), false).sender_address, "me@example.com");
+    }
+
+    #[test]
+    fn the_inbox_total_is_read_from_the_label() {
+        let read = |json: &str| {
+            serde_json::from_str::<LabelDetail>(json)
+                .unwrap()
+                .threads_total
+        };
+        assert_eq!(
+            read(r#"{"id":"INBOX","messagesTotal":90,"threadsTotal":41,"threadsUnread":3}"#),
+            Some(41)
+        );
+        assert_eq!(read(r#"{"id":"INBOX","threadsTotal":0}"#), Some(0));
+        assert_eq!(read(r#"{"id":"INBOX"}"#), None);
+    }
+
+    #[test]
     fn html_only_mail_becomes_text() {
         let json =
             r#"{"mimeType":"text/html","body":{"data":"PHA-SGVsbG8gPGI-d29ybGQ8L2I-PC9wPg"}}"#;
@@ -2603,8 +2988,10 @@ mod tests {
         let config = Config {
             client_id: "id.apps.googleusercontent.com".into(),
             client_secret: Some("secret".into()),
+            token_url: TOKEN_URL.into(),
         };
-        let (sign_in, url) = SignIn::start(&config, false, None).unwrap();
+        let _alone = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (sign_in, url) = SignIn::start(&config, &scopes(&[], &[]), None).unwrap();
         let url = url::Url::parse(&url).unwrap();
         let get = |k: &str| {
             url.query_pairs()
@@ -2622,15 +3009,66 @@ mod tests {
         assert_eq!(get("state"), sign_in.authorization.state);
         assert!(!url.as_str().contains("secret"));
         // Full mail access (permanent delete) is only asked for when it is needed.
-        assert_eq!(get("scope"), SCOPE);
-        assert!(SCOPE.contains("userinfo.profile"));
-        let (_, full) = SignIn::start(&config, true, None).unwrap();
+        assert_eq!(get("scope"), BASE_SCOPES.join(" "));
+        let (_, full) = SignIn::start(&config, &scopes(&[], &[MAIL_FULL]), None).unwrap();
         assert!(full.contains("mail.google.com"));
         // Signing in again points at that account, and takes no other.
-        let (_, again) = SignIn::start(&config, false, Some("a@example.com")).unwrap();
+        let (_, again) = SignIn::start(&config, &scopes(&[], &[]), Some("a@example.com")).unwrap();
         assert!(again.contains("login_hint=a%40example.com"));
         assert!(check_same_account("a@example.com", "A@Example.com").is_ok());
         assert!(check_same_account("a@example.com", "b@example.com").is_err());
+    }
+
+    #[test]
+    fn a_sign_in_asks_again_for_everything_granted_before() {
+        let asked = scopes(&[MAIL_FULL.to_string()], &[CONTACTS]);
+        let mut expected: Vec<String> = BASE_SCOPES.iter().map(|s| s.to_string()).collect();
+        expected.extend([MAIL_FULL.to_string(), CONTACTS.to_string()]);
+        assert_eq!(asked, expected);
+    }
+
+    #[test]
+    fn a_plain_sign_in_after_full_access_keeps_full_access() {
+        assert!(scopes(&[MAIL_FULL.to_string()], &[]).contains(&MAIL_FULL.to_string()));
+    }
+
+    #[test]
+    fn a_scope_this_build_does_not_know_is_never_asked() {
+        let asked = scopes(&["https://example.com/everything".to_string()], &[]);
+        assert_eq!(asked, BASE_SCOPES.map(String::from));
+    }
+
+    #[test]
+    fn no_scope_is_asked_twice() {
+        let asked = scopes(
+            &[BASE_SCOPES[0].to_string(), CONTACTS.to_string()],
+            &[CONTACTS],
+        );
+        assert_eq!(asked.len(), 3);
+    }
+
+    #[test]
+    fn the_granted_scopes_are_read_from_the_token_reply() {
+        let reply: TokenResponse = serde_json::from_str(
+            r#"{"access_token":"a","expires_in":3599,"scope":"https://mail.google.com/ https://www.googleapis.com/auth/contacts.readonly"}"#,
+        )
+        .unwrap();
+        assert_eq!(granted_of(&reply), [MAIL_FULL, CONTACTS]);
+    }
+
+    #[test]
+    fn a_newer_sign_in_stops_the_one_still_waiting() {
+        let config = Config {
+            client_id: "id".into(),
+            client_secret: Some("secret".into()),
+            token_url: TOKEN_URL.into(),
+        };
+        let _alone = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (older, _) = SignIn::start(&config, &scopes(&[], &[]), None).unwrap();
+        let waiter = std::thread::spawn(move || older.wait_for_code());
+        let (_newer, _) = SignIn::start(&config, &scopes(&[], &[]), None).unwrap();
+        let error = waiter.join().unwrap().unwrap_err();
+        assert!(error.is::<Replaced>(), "{error:#}");
     }
 
     #[test]
@@ -2638,8 +3076,10 @@ mod tests {
         let config = Config {
             client_id: "id".into(),
             client_secret: Some("secret".into()),
+            token_url: TOKEN_URL.into(),
         };
-        let (sign_in, _) = SignIn::start(&config, false, None).unwrap();
+        let _alone = SIGN_IN_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        let (sign_in, _) = SignIn::start(&config, &scopes(&[], &[]), None).unwrap();
         let port = sign_in.listener.local_addr().unwrap().port();
         let state = sign_in.authorization.state.clone();
         let waiter = std::thread::spawn(move || sign_in.wait_for_code());
@@ -2685,5 +3125,429 @@ mod tests {
         let two = r#"{"photos":[{"url":"a"},{"url":"b","metadata":{"primary":true}}]}"#;
         assert_eq!(pick(two).as_deref(), Some("b"));
         assert_eq!(pick("{}"), None);
+    }
+
+    /// Serves one HTTP reply with a body of `len` bytes, on a local port.
+    fn serve_body(len: usize) -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+            let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n");
+            stream.write_all(head.as_bytes()).unwrap();
+            let chunk = vec![b'x'; 64 * 1024];
+            let mut left = len;
+            while left > 0 {
+                let n = left.min(chunk.len());
+                if stream.write_all(&chunk[..n]).is_err() {
+                    return;
+                }
+                left -= n;
+            }
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn a_reply_past_ten_megabytes_is_read_whole() {
+        let len = 12 * 1024 * 1024;
+        let Outcome::Answered(response) =
+            exchange(agent(), &Call::get(&serve_body(len)), Payload::None)
+        else {
+            panic!("no answer");
+        };
+        assert_eq!(
+            read_reply(response, exchange_deadline(0)).unwrap().len(),
+            len
+        );
+    }
+
+    #[test]
+    fn a_reply_past_the_limit_is_refused() {
+        let len = REPLY_LIMIT as usize + 1;
+        let Outcome::Answered(response) =
+            exchange(agent(), &Call::get(&serve_body(len)), Payload::None)
+        else {
+            panic!("no answer");
+        };
+        assert!(read_reply(response, exchange_deadline(0)).is_err());
+    }
+
+    /// Answers one request with `status`, and hands over the request as it arrived.
+    fn serve_once(status: u16) -> (String, std::sync::mpsc::Receiver<String>) {
+        use std::io::Read as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen, request) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream
+                .set_read_timeout(Some(Duration::from_secs(2)))
+                .unwrap();
+            let mut got = Vec::new();
+            let mut chunk = [0u8; 4096];
+            while let Ok(n) = stream.read(&mut chunk) {
+                got.extend_from_slice(&chunk[..n]);
+                let text = String::from_utf8_lossy(&got);
+                if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                    let length = head
+                        .lines()
+                        .find_map(|l| {
+                            l.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|v| v.trim().parse::<usize>().unwrap())
+                        })
+                        .unwrap_or(0);
+                    if body.len() >= length {
+                        break;
+                    }
+                }
+                if n == 0 {
+                    break;
+                }
+            }
+            let _ = seen.send(String::from_utf8_lossy(&got).into_owned());
+            let _ = stream
+                .write_all(format!("HTTP/1.1 {status} X\r\nContent-Length: 0\r\n\r\n").as_bytes());
+        });
+        (format!("http://127.0.0.1:{port}/revoke"), request)
+    }
+
+    #[test]
+    fn signing_out_revokes_the_token_in_the_body_of_a_post() {
+        let (url, request) = serve_once(200);
+        revoke_at(&url, "1//tok/en+x").unwrap();
+        let request = request.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (head, body) = request.split_once("\r\n\r\n").unwrap();
+        assert!(head.starts_with("POST /revoke HTTP/1.1"), "{head}");
+        assert!(!head.contains("tok"), "the token must not be in the URL");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("application/x-www-form-urlencoded")
+        );
+        assert_eq!(body, "token=1%2F%2Ftok%2Fen%2Bx");
+    }
+
+    #[test]
+    fn a_refused_revocation_is_an_error() {
+        let (url, _request) = serve_once(400);
+        assert!(revoke_at(&url, "t").is_err());
+    }
+
+    /// Takes connections and never answers.
+    fn serve_silence() -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let held: Vec<TcpStream> = listener.incoming().map_while(Result::ok).collect();
+            drop(held);
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    /// Takes an upload 64 KB every 50 ms for `slow`, then the rest at once, and answers.
+    fn serve_slow_upload(slow: Duration) -> String {
+        use std::io::Read as _;
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    return;
+                }
+                if let Some(value) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse::<usize>().unwrap();
+                }
+                if line == "\r\n" {
+                    break;
+                }
+            }
+            let started = Instant::now();
+            let mut chunk = vec![0; 64 * 1024];
+            let mut left = length;
+            while left > 0 && started.elapsed() < slow {
+                match reader.read(&mut chunk[..left.min(64 * 1024)]) {
+                    Ok(0) | Err(_) => return,
+                    Ok(n) => left -= n,
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let mut rest = vec![0; left];
+            if reader.read_exact(&mut rest).is_err() {
+                return;
+            }
+            let _ = reader
+                .into_inner()
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n{}");
+        });
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    const STALL: Duration = Duration::from_millis(300);
+
+    #[test]
+    fn a_stalled_request_fails_after_the_stall_timeout_whatever_its_total() {
+        let started = Instant::now();
+        let far = Instant::now() + Duration::from_secs(300);
+        let outcome = exchange(
+            &stalling_after(STALL),
+            &Call::post(&serve_silence()),
+            Payload::Bytes(b"{}", far),
+        );
+        assert!(matches!(outcome, Outcome::Failed(_)));
+        let took = started.elapsed();
+        assert!(took >= STALL && took < STALL * 4, "took {took:?}");
+    }
+
+    #[test]
+    fn a_large_upload_that_keeps_moving_outlasts_the_stall_timeout() {
+        let body = vec![b'x'; 16 * 1024 * 1024];
+        let slow = STALL * 4;
+        let url = serve_slow_upload(slow);
+        let started = Instant::now();
+        let outcome = exchange(
+            &stalling_after(STALL),
+            &Call::post(&url),
+            Payload::Bytes(&body, exchange_deadline(body.len())),
+        );
+        let Outcome::Answered(response) = outcome else {
+            panic!("no answer");
+        };
+        assert!(started.elapsed() >= slow);
+        assert_eq!(Outcome::text(response), "{}");
+    }
+
+    #[test]
+    fn an_upload_past_its_deadline_is_stopped() {
+        let body = vec![b'x'; 16 * 1024 * 1024];
+        let url = serve_slow_upload(Duration::from_secs(30));
+        let started = Instant::now();
+        let outcome = exchange(
+            &stalling_after(Duration::from_secs(20)),
+            &Call::post(&url),
+            Payload::Bytes(&body, Instant::now() + STALL),
+        );
+        assert!(matches!(outcome, Outcome::Failed(_)));
+        assert!(
+            started.elapsed() < STALL * 4,
+            "took {:?}",
+            started.elapsed()
+        );
+    }
+
+    /// Why a send to `url` failed, as `finish` decides it.
+    fn failure_sending_to(url: &str) -> anyhow::Error {
+        let client = Client::new(
+            Config {
+                client_id: String::new(),
+                client_secret: None,
+                token_url: TOKEN_URL.into(),
+            },
+            String::new(),
+            String::new(),
+        );
+        let outcome = exchange(
+            &stalling_after(STALL),
+            &Call::post(url),
+            Payload::Bytes(b"{}", exchange_deadline(2)),
+        );
+        client.finish(outcome).expect_err("the send failed")
+    }
+
+    /// A port nothing listens on.
+    fn closed_port() -> String {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        format!("http://127.0.0.1:{port}/")
+    }
+
+    #[test]
+    fn a_refused_connection_never_left() {
+        let error = failure_sending_to(&closed_port());
+        assert!(
+            error.is::<Offline>() && !error.is::<MayHaveArrived>(),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_handshake_that_stalls_never_left() {
+        let url = serve_silence().replace("http://", "https://");
+        let error = failure_sending_to(&url);
+        assert!(
+            error.is::<Offline>() && !error.is::<MayHaveArrived>(),
+            "{error:#}"
+        );
+    }
+
+    #[test]
+    fn a_stalled_reply_may_have_arrived() {
+        let error = failure_sending_to(&serve_silence());
+        assert!(error.is::<MayHaveArrived>(), "{error:#}");
+    }
+
+    #[test]
+    fn a_connection_closed_before_the_reply_may_have_arrived() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0u8; 1024];
+            let _ = std::io::Read::read(&mut stream, &mut request);
+        });
+        let error = failure_sending_to(&format!("http://127.0.0.1:{port}/"));
+        assert!(error.is::<MayHaveArrived>(), "{error:#}");
+    }
+
+    /// A fake Gmail whose token endpoint, `/token`, renews to "new", and whose other
+    /// requests `api` answers.
+    fn renewing(
+        api: impl Fn(&crate::http_fake::Request) -> crate::http_fake::Reply + Send + Sync + 'static,
+    ) -> crate::http_fake::Server {
+        use crate::http_fake::{Reply, Server};
+        Server::start(move |request| {
+            if request.line.starts_with("POST /token") {
+                Reply::json(serde_json::json!({"access_token": "new", "expires_in": 3600}))
+            } else {
+                api(request)
+            }
+        })
+    }
+
+    /// A client holding the token "old", renewing at `server`.
+    fn client_renewing_at(server: &crate::http_fake::Server) -> Client {
+        let config = Config {
+            client_id: "id".into(),
+            client_secret: Some("secret".into()),
+            token_url: format!("{}/token", server.base),
+        };
+        let client = Client::new(config, "refresh".into(), String::new());
+        client.remember("old".into(), 3600);
+        client
+    }
+
+    fn lines(server: &crate::http_fake::Server) -> Vec<String> {
+        server.requests().into_iter().map(|r| r.line).collect()
+    }
+
+    #[test]
+    fn a_refused_token_is_renewed_and_the_request_made_once_more() {
+        use crate::http_fake::Reply;
+        let server = renewing(|request| match request.header("authorization") {
+            Some("Bearer new") => Reply::json(serde_json::json!({})),
+            _ => Reply::status(401),
+        });
+        let client = client_renewing_at(&server);
+        let call = Call::get(&format!("{}/api", server.base));
+        let outcome = client.authorized(&call, Payload::None).unwrap();
+        assert!(
+            matches!(outcome, Outcome::Answered(_))
+                && lines(&server) == ["GET /api", "POST /token", "GET /api"],
+            "{:?}",
+            lines(&server)
+        );
+    }
+
+    #[test]
+    fn a_token_refused_twice_is_renewed_only_once() {
+        let server = renewing(|_| crate::http_fake::Reply::status(401));
+        let client = client_renewing_at(&server);
+        let call = Call::get(&format!("{}/api", server.base));
+        let outcome = client.authorized(&call, Payload::None).unwrap();
+        let error = client.finish(outcome).expect_err("refused");
+        assert!(
+            error.to_string().contains("did not accept")
+                && lines(&server) == ["GET /api", "POST /token", "GET /api"],
+            "{error} {:?}",
+            lines(&server)
+        );
+    }
+
+    #[test]
+    fn a_profile_photo_redirect_is_not_followed() {
+        use crate::http_fake::{Reply, Server};
+        let elsewhere = Server::start(|_| Reply::ok(b"photo".to_vec()));
+        let to = format!("{}/photo", elsewhere.base);
+        let server = Server::start(move |_| Reply::redirect(&to));
+        let fetched = photo_bytes(&format!("{}/a=s128-c", server.base));
+        assert!(
+            fetched.is_err() && server.requests().len() == 1 && elsewhere.requests().is_empty(),
+            "{fetched:?}"
+        );
+    }
+
+    #[test]
+    fn a_redirected_write_is_not_followed_and_may_have_arrived() {
+        let server = renewing(|_| crate::http_fake::Reply::redirect("/elsewhere"));
+        let client = client_renewing_at(&server);
+        let sent = client.send::<serde_json::Value>(
+            Call::post(&format!("{}/api", server.base)),
+            Some(serde_json::json!({"raw": "x"})),
+        );
+        let error = sent.expect_err("not followed");
+        assert!(
+            error.is::<MayHaveArrived>() && lines(&server) == ["POST /api"],
+            "{error} {:?}",
+            lines(&server)
+        );
+    }
+
+    #[test]
+    fn a_redirected_read_is_followed() {
+        use crate::http_fake::Reply;
+        let server = renewing(|request| match request.line.as_str() {
+            "GET /api" => Reply::redirect("/moved"),
+            _ => Reply::json(serde_json::json!({"ok": true})),
+        });
+        let client = client_renewing_at(&server);
+        let read =
+            client.send::<serde_json::Value>(Call::get(&format!("{}/api", server.base)), None);
+        assert!(
+            read.is_ok() && lines(&server) == ["GET /api", "GET /moved"],
+            "{read:?} {:?}",
+            lines(&server)
+        );
+    }
+
+    #[test]
+    fn a_redirected_token_request_is_not_followed() {
+        use crate::http_fake::{Reply, Server};
+        let server = Server::start(|_| Reply::redirect("/elsewhere"));
+        let result = token_request(&format!("{}/token", server.base), &[("a", "b")]);
+        assert!(
+            result.is_err() && lines(&server) == ["POST /token"],
+            "{:?}",
+            lines(&server)
+        );
+    }
+
+    #[test]
+    fn a_redirected_revocation_is_not_confirmed() {
+        use crate::http_fake::{Reply, Server};
+        let server = Server::start(|_| Reply::redirect("/elsewhere"));
+        let result = revoke_at(&format!("{}/revoke", server.base), "t");
+        assert!(
+            result.is_err() && lines(&server) == ["POST /revoke"],
+            "{:?}",
+            lines(&server)
+        );
+    }
+
+    #[test]
+    fn a_large_upload_is_given_the_time_a_slow_link_needs() {
+        assert_eq!(exchange_timeout(0), EXCHANGE_TIMEOUT);
+        let message = 25 * 1024 * 1024;
+        // 25 MB at 16 KiB/s is 1,600 s.
+        assert_eq!(
+            exchange_timeout(message),
+            EXCHANGE_TIMEOUT + Duration::from_secs(1600)
+        );
     }
 }
