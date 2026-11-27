@@ -4,7 +4,7 @@
 //!
 //! The whole list is synced into the account's encrypted store (`contact-index`) at most
 //! once a day, Google's with sync tokens. Photos are fetched only for senders shown, and
-//! kept as our own small copy (`pictures::disk::Key::Account`).
+//! kept by the app as its own small copy.
 
 use std::collections::BTreeMap;
 

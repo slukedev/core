@@ -1,6 +1,7 @@
-//! Keeping one bug from ending the app. GPUI aborts on a panic in any task, so code that
-//! reads mail from anyone turns a panic into a failure of that one read, and a panic while
-//! a lock was held does not make every later user of that lock panic too.
+//! Keeping one bug from ending the app. An app's executor may abort on a panic in a task
+//! (GPUI's does), so code that reads mail from anyone turns a panic into a failure of that
+//! one read, and a panic while a lock was held does not make every later user of that lock
+//! panic too.
 
 use std::sync::{Mutex, MutexGuard, PoisonError};
 

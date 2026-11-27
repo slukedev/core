@@ -92,7 +92,7 @@ fn read_message(raw: &[u8], message_key: &str) -> Option<Message> {
         blocks,
         html,
         // Any server can write this header, and these servers are not known to put their
-        // own above it (see `pictures::auth`).
+        // own above it (see `authentication`).
         auth: crate::authentication::Auth::Unknown,
     })
 }
